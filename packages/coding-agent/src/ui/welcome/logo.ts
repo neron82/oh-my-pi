@@ -11,6 +11,18 @@ export const LOGO: readonly string[] = ["████████████", 
 /** Columns of {@link LOGO}. */
 export const LOGO_WIDTH = 12;
 
+/**
+ * Small ASCII whale (DeepSeek's mark) rendered beneath the welcome lockup.
+ * Kept within the logo width so narrow terminals never overflow.
+ */
+export const DEEPSEEK_LOGO: readonly string[] = [
+	'   .-""-.  ',
+	"  /  _  \\  ",
+	" |  (_)  | ",
+	"  \\  ^  /  ",
+	"   '-..-'  ",
+];
+
 /** The `omp` wordmark in half-blocks, set beside the logo from its second row (the `p` descends a row). */
 export const WORDMARK: readonly string[] = ["▄▀▀▄ █▀▄▀▄ █▀▀▄", "▀▄▄▀ █ █ █ █▄▄▀", "           █"];
 

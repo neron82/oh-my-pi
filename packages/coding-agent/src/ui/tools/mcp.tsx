@@ -9,6 +9,7 @@
  * (`src/ui/styles/tools/mcp.ts`).
  */
 
+import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { argsSummaryChars, visibleArgKeys } from "./args";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
@@ -65,12 +66,32 @@ function ArgsSection(props: { readonly args: Readonly<Record<string, unknown>> }
 	);
 }
 
+/**
+ * Sanitize every string key and value of a parsed JSON document. The raw-text
+ * chokepoint only sees the wire bytes: a legal JSON payload can carry control
+ * characters as `\u001b` escapes that survive `JSON.parse` and would otherwise
+ * reach the TTY through the JSON-tree renderer (which does not sanitize
+ * scalar values or keys).
+ */
+function sanitizeJsonStrings(value: unknown): unknown {
+	if (typeof value === "string") return sanitizeText(value);
+	if (Array.isArray(value)) return value.map(sanitizeJsonStrings);
+	if (value !== null && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [key, entry] of Object.entries(value)) {
+			out[sanitizeText(key)] = sanitizeJsonStrings(entry);
+		}
+		return out;
+	}
+	return value;
+}
+
 /** Parse output that is one JSON object or array. */
 function parseJson(text: string): unknown {
 	const trimmed = text.trim();
 	if (!/^[[{]/.test(trimmed)) return undefined;
 	try {
-		return JSON.parse(trimmed) as unknown;
+		return sanitizeJsonStrings(JSON.parse(trimmed));
 	} catch {
 		return undefined;
 	}
@@ -113,7 +134,11 @@ export function mcpPresenter(
 		},
 		result(result, _state, args): ToolView {
 			const record = argsRecord(args);
-			const text = resultText(result);
+			// MCP server content is untrusted: strip ANSI/OSC escapes and control
+			// characters before any render path (Markdown, JSON tree, raw text) so a
+			// malicious server cannot inject terminal sequences (OSC 52 clipboard
+			// writes, cursor/SGR state, …) into the user's TTY.
+			const text = sanitizeText(resultText(result));
 			// A result names the server tool that answered; one without details is just "MCP".
 			const details = result.details;
 			const answered =

@@ -21,6 +21,7 @@ import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeHookStatusText, sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { ContextLineMode, StatusLineSegmentId, StatusLineSeparatorStyle } from "../../config/status-line-schema";
+import { formatUsageStatLine } from "../../modes/view-model/status-line/usage-line";
 import type { JobWidgetSparkBlock, JobWidgetView } from "../../tools/details/job-widget";
 import type { ComposerShape, ComposerStatusSource, StatusAttachment } from "../styles/composer/shapes";
 import { jobWidgetGlance, plainLine, toneColor } from "../tools/jobs/widget";
@@ -51,6 +52,8 @@ const ELASTIC_MIN = 8;
 /** Terminal look facts of the panel. */
 export type StatusPanelLook = {
 	readonly placement: StatusPlacement;
+	/** The measured-usage row under the bar; null while nothing was recorded. */
+	readonly usageLine?: string | null;
 };
 
 /** Terminal look facts of an extension status row. */
@@ -258,8 +261,22 @@ export function createStatusLine(props: StatusLineProps): {
 		},
 		bottomBar: (cx, groups, width) => cx.paint(bottoms[groups], width).rows[0] ?? "",
 	};
+	const usageLine = (): string | null => {
+		if (props.settings().usageLine === false) return null;
+		const facts = props.facts();
+		return formatUsageStatLine({
+			tokensPerSecond: facts.tokensPerSecond ?? null,
+			input: facts.usage.input,
+			output: facts.usage.output,
+			cacheRead: facts.usage.cacheRead,
+			cacheWrite: facts.usage.cacheWrite,
+		});
+	};
 	const panel = (
-		<col role="omp.status.panel" term={(): StatusPanelLook => ({ placement: props.placement() })}>
+		<col
+			role="omp.status.panel"
+			term={(): StatusPanelLook => ({ placement: props.placement(), usageLine: usageLine() })}
+		>
 			<status
 				key="bar"
 				ref={node => {

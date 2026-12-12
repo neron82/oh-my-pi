@@ -235,6 +235,11 @@ function paintPanel(node: UiNode, cx: PaintContext): Block {
 			if (bar.rows.length === 0) continue;
 			if (placement.gap) blocks.push({ rows: [""] });
 			blocks.push(bar);
+			// The measured-usage row keeps the bar's visibility: tok/s, provider
+			// cache-hit rate, and session totals, all from recorded usage.
+			const usage = props.term?.usageLine;
+			if (usage)
+				blocks.push({ rows: [cx.theme.style("dim", truncate(usage, cx.width, cx.theme.symbols.ellipsis))] });
 		} else blocks.push(cx.paint(child, cx.width));
 	}
 	return stack(blocks, 0);

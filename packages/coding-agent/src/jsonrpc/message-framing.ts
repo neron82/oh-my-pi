@@ -227,6 +227,8 @@ interface ByteChunkReader {
 export async function* readFramedMessages(
 	reader: ByteChunkReader,
 	onResync: (headerText: string) => void,
+	/** Called once the framer hits its buffer cap; the stream then ends. */
+	onOverflow?: () => void,
 ): AsyncGenerator<string> {
 	const framer = new MessageFramer(Buffer.alloc(0));
 	while (true) {
@@ -234,5 +236,9 @@ export async function* readFramedMessages(
 		if (done) return;
 		framer.push(value);
 		yield* framer.drain(onResync);
+		if (framer.overflowed) {
+			onOverflow?.();
+			return;
+		}
 	}
 }

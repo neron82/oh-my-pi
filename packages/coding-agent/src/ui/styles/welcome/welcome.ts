@@ -18,7 +18,7 @@ import { replaceTabs, spaces, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/w
 import type { ColorDepth } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import type { TspText } from "@oh-my-pi/pi-wire";
-import { INTRO_MS, introLogo, LOGO_WIDTH, WORDMARK, WORDMARK_WIDTH } from "../../welcome/logo";
+import { DEEPSEEK_LOGO, INTRO_MS, introLogo, LOGO_WIDTH, WORDMARK, WORDMARK_WIDTH } from "../../welcome/logo";
 import { updatePercent, updateTone, type VersionUpdate, type WelcomeLook } from "../../welcome/welcome";
 
 /** Columns between the logo and the wordmark. */
@@ -130,6 +130,14 @@ function paintWelcome(node: UiNode, cx: PaintContext): Block {
 		const form = updateForms(theme, look.update).find(candidate => visibleWidth(candidate) <= free);
 		if (form) rows[VERSION_ROW] = `${versionRow} ${form}`;
 	}
+	if (room >= LOGO_WIDTH)
+		rows.push(
+			"",
+			...centered(
+				DEEPSEEK_LOGO.map(line => theme.style("dim", line)),
+				width,
+			),
+		);
 	if (width >= TIP_MIN_COLUMNS) {
 		const phase = look.isNew && look.introStart !== null ? cx.now() / NEW_GLOW_MS : 0;
 		const tip = tipRows(look, Math.min(room, TIP_MEASURE), cx, phase);

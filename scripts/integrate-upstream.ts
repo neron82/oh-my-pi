@@ -59,7 +59,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { containsLegacyVersionSentinel, containsVersionStamp } from "../packages/natives/native/version-sentinel.js";
-import { detectHostAvx2Support, resolveLocalHostAddon } from "./host-detect";
+import { resolveLocalHostAddon } from "./host-detect";
 
 const SCRIPT_DIR = import.meta.dir;
 const MANIFEST_REL = path.join("scripts", "integrate", "fork-paths.json");
@@ -918,7 +918,6 @@ function hostAddonFilename(): string {
 	return resolveLocalHostAddon({
 		platform: process.platform,
 		arch: process.arch,
-		avx2: detectHostAvx2Support(),
 	}).filename;
 }
 

@@ -65,7 +65,8 @@ describe("claude-trace proxy caps", () => {
 		const proxy = new ClaudeMessagesProxy({ port: 0 });
 		await proxy.start();
 		try {
-			const socket = net.connect(proxy.port, proxy.host);
+			const url = new URL(proxy.url);
+			const socket = net.connect(Number(url.port), url.hostname);
 			await new Promise<void>((resolve, reject) => {
 				socket.once("connect", () => resolve());
 				socket.once("error", reject);

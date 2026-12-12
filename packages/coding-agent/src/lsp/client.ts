@@ -679,15 +679,19 @@ async function startMessageReader(client: LspClient): Promise<void> {
 
 	let readerFailed = false;
 	try {
-		for await (const messageText of readFramedMessages(reader, headerText => {
-			// Non-protocol bytes on stdout (e.g. a wrapper script printing).
-			// Drop past the bogus terminator and resync instead of stalling
-			// on the same junk header forever.
-			logger.warn("LSP framing resync: header block without Content-Length", {
-				server: client.name,
-				header: headerText.slice(0, 200),
-			});
-		})) {
+		for await (const messageText of readFramedMessages(
+			reader,
+			headerText => {
+				// Non-protocol bytes on stdout (e.g. a wrapper script printing).
+				// Drop past the bogus terminator and resync instead of stalling
+				// on the same junk header forever.
+				logger.warn("LSP framing resync: header block without Content-Length", {
+					server: client.name,
+					header: headerText.slice(0, 200),
+				});
+			},
+			() => logger.error("LSP frame buffer overflow; tearing down connection", { server: client.name }),
+		)) {
 			// A malformed message or a throwing server-request handler must not
 			// kill the reader — later messages are still well-framed.
 			try {
@@ -802,10 +806,6 @@ async function startMessageReader(client: LspClient): Promise<void> {
 					server: client.name,
 					error: err instanceof Error ? err.message : String(err),
 				});
-			}
-			if (framer.overflowed) {
-				logger.error("LSP frame buffer overflow; tearing down connection", { server: client.name });
-				break;
 			}
 		}
 	} catch (err) {

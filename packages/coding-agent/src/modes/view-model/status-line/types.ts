@@ -61,6 +61,9 @@ export interface StatusLineSettings {
 	 *  usage. `embedded` moves configured context segments into the annotated
 	 *  gauge as percentage and window labels. Box composer only. */
 	contextLine?: ContextLineMode;
+	/** Second line below the status bar with measured usage (tok/s, cache-hit
+	 *  rate, session input/output totals). Default on. */
+	usageLine?: boolean;
 }
 
 /** How close an account's saved resets are to expiring, when it is worth a warning. */

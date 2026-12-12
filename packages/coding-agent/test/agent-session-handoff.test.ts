@@ -389,6 +389,14 @@ describe("AgentSession handoff", () => {
 
 	describe("with a transcript snapcompact cannot render", () => {
 		beforeEach(() => {
+			// Font coverage is a host fact. A host whose font database maps every
+			// scalar cannot reproduce "no installed font covers the transcript",
+			// so pin the preflight's verdict and test the fallback contract.
+			vi.spyOn(snapcompact, "resolveShapeAndScan").mockImplementation(async (text, model, variant) => ({
+				shape: snapcompact.resolveShapeForText(text, model, variant),
+				isSafe: false,
+				unrenderableRatio: 1,
+			}));
 			mockPreparation({
 				messagesToSummarize: [userMessage(UNRENDERABLE_SNAPCOMPACT_TEXT.repeat(100), 1)],
 				settings: { ...compactionModule.DEFAULT_COMPACTION_SETTINGS, strategy: "snapcompact" },

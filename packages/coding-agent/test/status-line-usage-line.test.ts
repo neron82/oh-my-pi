@@ -1,72 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
+import { describe, expect, it } from "bun:test";
+import type { UiNode } from "@oh-my-pi/pi-tui";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import type { StatusFacts, StatusPlacement } from "../src/ui/status/facts";
+import type { StatusLineSettings } from "../src/modes/view-model/status-line/types";
 import {
 	formatCompactTokenCount,
 	formatTokensPerSecond,
 	formatUsageStatLine,
-	StatusLineComponent,
-} from "@oh-my-pi/pi-tui/status-line";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-
-beforeAll(async () => {
-	resetSettingsForTest();
-	await Settings.init({ inMemory: true });
-	await initTheme();
-});
-
-afterAll(() => {
-	resetSettingsForTest();
-});
-
-/** Component bound to real session-usage totals and a 100 tok/s assistant
- * stream (200 output tokens over an explicit 2s duration), for stat-line
- * pipeline tests. */
-function makeUsageComponent(
-	totals: { input: number; output: number; cacheRead: number; cacheWrite: number },
-	options: { usageLine?: boolean },
-): StatusLineComponent {
-	const messages = [{ role: "assistant", timestamp: 1, duration: 2_000, usage: { output: 200 } }];
-	const model = { id: "deepseek-chat", contextWindow: 100_000, provider: "deepseek" };
-	const session = {
-		state: { messages, model },
-		messages,
-		model,
-		systemPrompt: [],
-		agent: { state: { tools: [] } },
-		skills: [],
-		isStreaming: false,
-		isAutoThinking: false,
-		autoResolvedThinkingLevel: () => undefined,
-		isFastModeActive: () => false,
-		getAsyncJobSnapshot: () => ({ running: [] }),
-		getContextUsage: () => undefined,
-		modelRegistry: { isUsingOAuth: () => false },
-		sessionManager: {
-			getSessionName: () => undefined,
-			getSessionId: () => "usage-line-test",
-			getUsageStatistics: () => ({
-				...totals,
-				totalTokens: totals.input + totals.output + totals.cacheRead + totals.cacheWrite,
-				orchestrationInput: 0,
-				orchestrationOutput: 0,
-				orchestrationCacheRead: 0,
-				premiumRequests: 0,
-				cost: 0,
-			}),
-		},
-	} as unknown as ConstructorParameters<typeof StatusLineComponent>[0];
-	const component = new StatusLineComponent(session, statusLineHost);
-	component.updateSettings({
-		preset: "custom",
-		leftSegments: [],
-		rightSegments: [],
-		sessionAccent: false,
-		usageLine: options.usageLine,
-	});
-	return component;
-}
+} from "../src/modes/view-model/status-line/usage-line";
+import { createStatusLine } from "../src/ui/status/status-line";
 
 describe("formatCompactTokenCount", () => {
 	it("keeps counts under one thousand exact", () => {
@@ -121,34 +65,62 @@ describe("formatUsageStatLine", () => {
 	});
 });
 
+/** Minimal facts for an empty custom bar, with the usage the stat row reads. */
+function factsWithUsage(usage: { input: number; output: number; cacheRead: number; cacheWrite: number }): StatusFacts {
+	return {
+		usage: { ...usage, premiumRequests: 0, cost: 0 },
+		tokensPerSecond: 100,
+		usingSubscription: false,
+		subagents: 0,
+		jobs: 0,
+		context: { tokens: 0, window: 0, percent: null },
+		autoCompact: false,
+		cwd: "/tmp",
+		now: 0,
+		activeMs: 0,
+		hooks: [],
+	} as unknown as StatusFacts;
+}
+
+const SETTINGS: StatusLineSettings = {
+	preset: "custom",
+	leftSegments: ["time"],
+	rightSegments: [],
+	sessionAccent: false,
+};
+const PLACEMENT: StatusPlacement = { bar: "full", gap: false, autocomplete: false };
+
+/** The panel's rows, plain text, at `width` cells. */
+function panelRows(
+	usage: { input: number; output: number; cacheRead: number; cacheWrite: number },
+	settings: StatusLineSettings,
+): string[] {
+	const line = createStatusLine({
+		settings: () => settings,
+		facts: () => factsWithUsage(usage),
+		placement: () => PLACEMENT,
+	});
+	const env = corpusEnvironment("dark");
+	return plainRows(paintNode(env, line.panel as unknown as UiNode, 200).rows ?? []).map(row => row.trimEnd());
+}
+
 describe("usage stat line (second row below the status bar)", () => {
-	it("renders the second row below the standalone bar from the component pipeline", () => {
-		const component = makeUsageComponent(
+	it("renders the measured usage row under the bar", () => {
+		const rows = panelRows(
 			{ input: 46_842_394, output: 194_392, cacheRead: 4_637_397_006, cacheWrite: 0 },
-			{ usageLine: true },
+			{ ...SETTINGS, usageLine: true },
 		);
 
-		// getPreviewLines runs the real bar pipeline (renderBottomBar →
-		// #buildStatusLine), which recomputes the stat line from the same
-		// usageStats the segments see.
-		const lines = component
-			.getPreviewLines(200, { bottomBar: "full", statusAttachment: "top-rule-chip" })
-			.map(stripVTControlCharacters);
-
-		expect(lines).toContain("100 tok/s | Cache hit 99% | Input 46.8M tok · Output 194K tok");
+		expect(rows).toContain("100 tok/s | Cache hit 99% | Input 46.8M tok · Output 194K tok");
 	});
 
-	it("hides the second row when statusLine.usageLine is false", () => {
-		const component = makeUsageComponent(
+	it("hides the row when statusLine.usageLine is false", () => {
+		const rows = panelRows(
 			{ input: 1_000, output: 500, cacheRead: 0, cacheWrite: 0 },
-			{ usageLine: false },
+			{ ...SETTINGS, usageLine: false },
 		);
 
-		const lines = component
-			.getPreviewLines(200, { bottomBar: "full", statusAttachment: "top-rule-chip" })
-			.map(stripVTControlCharacters);
-
-		expect(lines.some(line => line.includes("tok/s") || line.includes("Cache hit") || line.includes("Input "))).toBe(
+		expect(rows.some(row => row.includes("tok/s") || row.includes("Cache hit") || row.includes("Input "))).toBe(
 			false,
 		);
 	});
