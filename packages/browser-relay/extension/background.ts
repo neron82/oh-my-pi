@@ -22,7 +22,7 @@ import {
 import { activeTabContext, installPanelHandlers } from "./worker/panel-handlers";
 import { PanelHub } from "./worker/panel-hub";
 import { connectRelay, relayStatus, setBusy, setRelayHandlers } from "./worker/relay";
-import { installRelayEvents } from "./worker/relay-events";
+import { installRelayEvents, setDownloadNaming } from "./worker/relay-events";
 import { runRelayRpc } from "./worker/relay-rpc";
 import { RPC_ABORT_LINE, RpcSessions } from "./worker/rpc-sessions";
 import { installSchedules } from "./worker/schedules";
@@ -63,6 +63,8 @@ setRelayHandlers({
 	input: relayInput,
 	status: status => hub.emit({ event: "relay", status }),
 	disconnected: () => {
+		// No relay is left to name a download, so none may wait for one.
+		setDownloadNaming(false);
 		void restoreRelayGroups();
 		void unmountAll();
 	},
@@ -116,7 +118,7 @@ chrome.tabs.onRemoved.addListener(tabId => void forgetTab(tabId));
 
 chrome.alarms.create("omp-relay-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(alarm => {
-	// Revives a reaped worker and reconnects a lost native port; a no-op while the port is open.
+	// Revives a reaped worker and reconnects a lost native port; a no-op while the relay serves this browser.
 	if (alarm.name === "omp-relay-keepalive") connectRelay();
 });
 
