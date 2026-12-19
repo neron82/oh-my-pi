@@ -76,8 +76,8 @@ export function canonicalTools(tools: Context["tools"]): string {
 }
 
 /**
- * Canonical form of one provider-level message. The field set mirrors
- * `AppendOnlyContextManager.#messageDigest` (role, content, provider-native
+ * Canonical form of one provider-level message. The field set covers every
+ * provider-serialized field (role, content, provider-native
  * replay/control state, both tool-call spellings, both tool-result id/name
  * spellings, error flag, assistant id) so monitor and sync disagree on nothing.
  */
@@ -127,7 +127,7 @@ export interface PromptStabilityReport {
 	requestIndex: number;
 	modelId: string;
 	providerId: string;
-	/** Whether the request went through the append-only context manager. */
+	/** Legacy append-only-manager flag; always false under committed heads. */
 	appendOnly: boolean;
 	/** Total serialized prompt size in UTF-8 bytes (system + active/inactive tools + messages). */
 	totalBytes: number;

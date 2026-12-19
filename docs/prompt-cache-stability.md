@@ -45,11 +45,14 @@ preserving the longest possible stable prompt prefix. The load-bearing ideas:
 OMP already solved several of these problems incrementally (issues #7404, #3406,
 #6625, #7139):
 
-- `AppendOnlyContextManager` (`packages/agent/src/append-only-context.ts`):
-  `StablePrefix` (frozen system prompt + tools snapshot, rebuilt only when a
-  fingerprint changes) + `AppendOnlyLog` (append-only message log; `syncMessages`
-  trims to the longest byte-stable prefix on in-place rewrites and re-appends the
-  diverged tail) — the OMP analogue of deepseek's surface projection.
+- Committed request heads (`session-tools.ts` / `wire-tools.ts`, upstream
+  `b71f0e1662`, replacing the former `AppendOnlyContextManager`): a per-model
+  committed head (system prompt + pinned wire tools) is the only writer of the
+  request prefix; prompt-input, skill, MCP, tool and settings changes are held
+  as hidden notices while the cache is warm and fold only at sanctioned events.
+  This subsumes the former `StablePrefix` + `AppendOnlyLog` design (frozen
+  snapshot rebuilt only on fingerprint change; `syncMessages` trimming to the
+  longest byte-stable prefix on in-place rewrites).
 - Date/cwd moved *out* of the system prompt into a per-request first-user-message
   reminder (`session/date-cwd-reminder.ts`), memoized on message identity so the
   append-only path keeps bytes stable.
@@ -66,7 +69,7 @@ OMP already solved several of these problems incrementally (issues #7404, #3406,
 
 | # | Source | Effect | Resolution |
 |---|--------|--------|------------|
-| 1 | Append-only mode `auto` resolves OFF for server-side prefix-cache providers (Anthropic, OpenAI, …) | Whole `Context` rebuilt fresh every turn; byte-stability of system/tools/messages is only accidental | `auto` now defaults ON for all providers; `off` remains an escape hatch |
+| 1 | Append-only mode `auto` resolves OFF for server-side prefix-cache providers (Anthropic, OpenAI, …) | Whole `Context` rebuilt fresh every turn; byte-stability of system/tools/messages is only accidental | `auto` now defaults ON for all providers; `off` remains an escape hatch — since superseded by unconditional committed heads (no opt-out setting) |
 | 2 | Skill list in the system prompt rendered in directory-scan order | A system-prompt rebuild (tool change, extension reload) could reorder skills and silently invalidate the prefix | Skills rendered in deterministic (name, then source) order |
 | 3 | Compaction summarization uses `SUMMARIZATION_SYSTEM_PROMPT` + a *text-serialized* `<conversation>` blob | The summarize request shares essentially no prefix bytes with the live request → full re-prefill of the whole shadowed region on local engines | KV-aligned summarization: replay the session's own system prompt + tools + verbatim region messages, append the instruction as the final user message (text mode retained for remote-endpoint compaction) |
 | 4 | No prefix-stability observability anywhere | "Why did this request lose its cache hit?" is unanswerable | `PromptStabilityMonitor` per agent + debug log, session dump section, TUI info line, OTEL attributes |
@@ -103,9 +106,9 @@ OMP already solved several of these problems incrementally (issues #7404, #3406,
   breakpoints (Anthropic) get stable breakpoints for free because the bytes are
   stable.
 - **Deep-frozen request objects.** OMP's transforms (obfuscation, snapcompact,
-  steering wrap) legitimately re-derive contexts each turn; the digest-based
-  longest-stable-prefix sync in `AppendOnlyContextManager` handles in-place rewrites
-  that a frozen-object model would reject.
+  steering wrap) legitimately re-derive contexts each turn; committed heads
+  hold the prefix while transforms re-derive the tail, so in-place rewrites of
+  already-sent messages still only cost the diverged tail.
 - **DeepSeek-specific message conventions.** No provider-specific framing is
   hardcoded into generic paths.
 

@@ -194,6 +194,10 @@ describe("default bench runtime", () => {
 				env: {
 					...process.env,
 					NO_COLOR: "1",
+					// A named host profile would override PI_CODING_AGENT_DIR and
+					// read the real profile's credentials/cache instead of the fixture.
+					OMP_PROFILE: "",
+					PI_PROFILE: "",
 					OPENCODE_API_KEY: apiKey,
 					PI_CODING_AGENT_DIR: tempDir.path(),
 				},

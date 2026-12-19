@@ -2,18 +2,13 @@
  * Prompt-cache benchmark — measures how much of each model request could be
  * served from a prefix/KV cache, for a deterministic multi-turn coding
  * trajectory driven through a real `AgentSession` (real system-prompt
- * construction, real tool registry, real tool execution, real append-only /
- * non-append-only request paths).
+ * construction, real tool registry, real tool execution, committed-head
+ * request paths).
  *
- * Two configurations, identical in every other respect (each run gets its
- * own fresh temp working directory, so the cwd value differs per run at
- * equal length — it rides in the first user message):
- *
- *   legacy — `provider.appendOnlyContext: "off"`, the pre-change effective
- *            default for server-side prefix-cache providers (Anthropic,
- *            OpenAI, …): the request context is rebuilt fresh on every step.
- *   new    — `provider.appendOnlyContext: "auto"`, the current default, which
- *            resolves to append-only ON for every provider.
+ * Every session pins a committed request head (system prompt + pinned wire
+ * tools) that only folds at sanctioned events, so the request context is an
+ * extension of the previous one unless a fold intervenes — that is what this
+ * measures.
  *
  * Measurements (computed independently of the stability monitor, from the
  * exact contexts handed to the provider; the monitor's reports are
@@ -283,8 +278,7 @@ interface RequestMetrics {
 
 interface ConfigResult {
 	label: string;
-	setting: string;
-	appendOnlyActive: boolean;
+	headPinned: boolean;
 	toolCount: number;
 	toolNames: string[];
 	requests: RequestMetrics[];
@@ -308,10 +302,9 @@ interface ConfigResult {
 	};
 }
 
-async function runConfiguration(label: string, setting: "off" | "auto", api: string): Promise<ConfigResult> {
-	// One shared prefix (mkdtemp appends a fixed-length random suffix) so both
-	// configurations produce equal-length temp paths: the cwd rides in the
-	// first user message and must not skew the cross-configuration byte totals.
+async function runConfiguration(label: string, api: string): Promise<ConfigResult> {
+	// One shared prefix (mkdtemp appends a fixed-length random suffix) so the
+	// temp path length is stable: the cwd rides in the first user message.
 	const tempDir = TempDir.createSync("prompt-cache-bench-");
 	try {
 		await fs.mkdir(tempDir.join("src"), { recursive: true });
@@ -372,7 +365,6 @@ async function runConfiguration(label: string, setting: "off" | "auto", api: str
 			modelRegistry,
 			settings: Settings.isolated({
 				"compaction.enabled": false,
-				"provider.appendOnlyContext": setting,
 			}),
 			model,
 			disableExtensionDiscovery: true,
@@ -470,8 +462,7 @@ async function runConfiguration(label: string, setting: "off" | "auto", api: str
 
 			return {
 				label,
-				setting,
-				appendOnlyActive: (session.agent as { appendOnlyContext?: unknown }).appendOnlyContext != null,
+				headPinned: session.agent.wireTools != null,
 				toolCount: contexts[0]?.tools?.length ?? 0,
 				toolNames: contexts[0]?.tools?.map(t => t.name) ?? [],
 				requests,
@@ -509,19 +500,12 @@ function kb(x: number): string {
 	return x >= 1024 ? `${(x / 1024).toFixed(1)}KB` : `${x}B`;
 }
 
-function printReport(legacy: ConfigResult, fresh: ConfigResult): void {
+function printReport(cfg: ConfigResult): void {
 	console.log("Prompt-cache benchmark");
 	console.log(`model anthropic/claude-bench · ${TURNS.length} turns · ${SCRIPTED_RESPONSES.length} model calls`);
-	console.log(
-		`tools: ${fresh.toolCount} (${fresh.toolNames.slice(0, 6).join(", ")}${fresh.toolCount > 6 ? ", …" : ""})\n`,
-	);
-	for (const cfg of [legacy, fresh]) {
-		const note =
-			cfg.setting === "off"
-				? "pre-change default for server-side cache providers"
-				: "current default (auto → append-only ON)";
-		console.log(`Configuration: ${cfg.label} — provider.appendOnlyContext=${cfg.setting} (${note})`);
-		console.log(`append-only active: ${cfg.appendOnlyActive ? "yes" : "no"}\n`);
+	console.log(`tools: ${cfg.toolCount} (${cfg.toolNames.slice(0, 6).join(", ")}${cfg.toolCount > 6 ? ", …" : ""})\n`);
+	{
+		console.log(`Configuration: ${cfg.label} — committed head pinned: ${cfg.headPinned ? "yes" : "no"}\n`);
 		console.log("  req  turn  total  stable-prefix  reuse   divergence       cause");
 		for (const r of cfg.requests) {
 			const stable = r.index === 1 ? "baseline".padEnd(9) : `${kb(r.stablePrefixBytes)}`.padEnd(9);
@@ -549,24 +533,18 @@ function printReport(legacy: ConfigResult, fresh: ConfigResult): void {
 		);
 		console.log(`    stability-monitor cross-check: ${s.monitorCrossCheck}\n`);
 	}
-	console.log("Δ (new − legacy):");
-	console.log(`  avg reuse: ${pct(fresh.summary.avgReuseRatio)} vs ${pct(legacy.summary.avgReuseRatio)}`);
-	console.log(
-		`  invalidations: ${fresh.summary.invalidations} vs ${legacy.summary.invalidations} · full rebuilds: ${fresh.summary.fullRebuilds} vs ${legacy.summary.fullRebuilds}`,
-	);
 }
 
 async function main(): Promise<void> {
 	const asJson = process.argv.includes("--json");
 	await Settings.init({ inMemory: true, cwd: process.cwd() });
-	const legacy = await runConfiguration("legacy", "off", "bench-legacy-api");
-	const fresh = await runConfiguration("new", "auto", "bench-new-api");
+	const result = await runConfiguration("committed-head", "bench-api");
 	if (asJson) {
-		console.log(JSON.stringify({ legacy, fresh }, null, 2));
+		console.log(JSON.stringify(result, null, 2));
 	} else {
-		printReport(legacy, fresh);
+		printReport(result);
 	}
-	if ([legacy, fresh].some(result => result.summary.monitorCrossCheck !== "matched")) {
+	if (result.summary.monitorCrossCheck !== "matched") {
 		throw new Error("Prompt-cache benchmark disagrees with the stability monitor");
 	}
 }

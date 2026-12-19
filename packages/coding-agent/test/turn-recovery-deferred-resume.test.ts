@@ -72,7 +72,7 @@ function createHost(model: Model, modelRegistry: ModelRegistry, capture: Capture
 		configWarnings: [],
 		model: () => model,
 		contextFitsModel: () => true,
-		textOutputCommitted: () => true,
+		textOutput: () => "committed",
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},
@@ -88,7 +88,6 @@ function createHost(model: Model, modelRegistry: ModelRegistry, capture: Capture
 		// test (the request-body-timeout recovery path is not exercised here).
 		promptSequence: () => 0,
 		resolveActiveEditMode: () => "hashline",
-		syncAfterModelChange: async () => {},
 		shakeForRequestBodyReadTimeout: async () => false,
 		sessionId: () => "test-session",
 		emitSessionEvent: async event => {
@@ -103,7 +102,9 @@ function createHost(model: Model, modelRegistry: ModelRegistry, capture: Capture
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () =>
 			({ deferredHandoff: false, continuationScheduled: false }) as RecoveryCompactionResult,
-		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: <T>(operation: () => T): T => operation(),
+		reconcileHead: async () => {},
+		forceHeadFold: async () => {},
 		scheduleDeferredResume: (sessionFile: string, entry: DeferredResumeEntry) => {
 			capture.scheduled.push({ sessionFile, entry });
 		},
