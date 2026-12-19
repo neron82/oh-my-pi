@@ -219,9 +219,6 @@ export type CompletionProbeCredential =
 			email?: string;
 			enterpriseUrl?: string;
 			apiEndpoint?: string;
-			orgId?: string;
-			region?: string;
-			inferenceRegion?: "global" | "eu" | "us";
 	  };
 
 /**
@@ -575,9 +572,6 @@ export interface OAuthRequestIdentity {
 	 * Claude `device_id` follow the account actually serving the request.
 	 */
 	accountId?: string;
-	orgId?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -599,8 +593,6 @@ export interface OAuthAccess {
 	/** Organization/workspace the credential is scoped to (Anthropic/ChatGPT multi-subscription). */
 	orgId?: string;
 	orgName?: string;
-	region?: string;
-	inferenceRegion?: "global" | "eu" | "us";
 }
 
 /**
@@ -1416,6 +1408,8 @@ export interface UsageApi {
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
 	reports(options?: {
 		provider?: Provider;
+		/** A periodic status refresh: only cached data for on-demand providers. */
+		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
@@ -1596,10 +1590,9 @@ export interface LimitsApi {
 	 * credential (fast mode not enabled, out of usage credits, fast-mode rate
 	 * limit). Until the block expires, tier-preferring selection treats that
 	 * credential as not offering the tier, so requests move to one that does or
-	 * run at standard speed; ordinary selection is unaffected. Resolves `false`
-	 * when the named stored row is gone or the refusal was already on record —
-	 * selection could not keep the tier away from this credential, so the
-	 * caller drops the tier itself.
+	 * run at standard speed; ordinary selection is unaffected. Returns `true`
+	 * if the refusal is now on record, including when another request already
+	 * recorded it; `false` if the tier cannot be recorded for this credential.
 	 */
 	markServiceTierUnavailable(provider: string, options: MarkServiceTierUnavailableOptions): Promise<boolean>;
 	/**
