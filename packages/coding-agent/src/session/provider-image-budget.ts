@@ -1,57 +1,38 @@
 import type {
 	Context,
-	DeveloperMessage,
 	ImageContent,
 	Message,
 	Model,
 	ProviderPayload,
-	TextContent,
-	ToolResultMessage,
 	ToolResultProviderMetadata,
 	UserContentBlock,
-	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
-import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
-import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
+import {
+	resolveImageCountBudget,
+	resolveInlineImageByteBudget,
+	resolveRequestBodyByteLimit,
+} from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@oh-my-pi/snapcompact";
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
 
-const IMAGE_OMISSION: TextContent = {
-	type: "text",
-	text: PROVIDER_IMAGE_OMISSION_TEXT,
-};
-
-/** Says `count` images were dropped from a message that keeps other content. */
-function omittedImages(count: number): TextContent {
-	return { type: "text", text: formatProviderImageOmission(count) };
-}
-
 /**
- * Body bytes added after the clamp sees the context: injected reminders, the provider's own system prompt, and
- * request fields (model, limits, thinking, stream). Reserved before protecting images against a body limit.
+ * Body bytes added after the image checks see the context: injected reminders, the provider's own system prompt, and
+ * request fields (model, limits, thinking, stream). Reserved when checking a body limit.
  */
 const REQUEST_ENVELOPE_BYTES = 64_000;
 
 /**
- * Images the clamp below is actually able to remove, and therefore the only
- * ones worth charging against the provider budget.
+ * Images a provider request carries, for hard-limit validation.
  *
  * Assistant turns are excluded on purpose. An assistant `ImageContent` is a
  * model OUTPUT (the Responses image-generation tool appends one per
- * `image_generation_call`), and no serializer sends it back as an input image:
- * `convertResponsesAssistantMessage` skips every block that is not text,
- * thinking, or a tool call, and the Anthropic replay branch has no `image`
- * arm at all. So an assistant image never occupies an input-image slot, and
- * counting it inflates the drop budget until the clamp starts evicting user
- * and tool-result images the provider was perfectly happy to accept.
- *
+ * `image_generation_call`), and no serializer sends it back as an input image.
  * A computer result on a route that sends its metadata screenshot counts as
  * that one image, whatever its content holds ({@link sentScreenshotBytes}).
  */
@@ -117,193 +98,6 @@ function sentImageBytes(message: Message, model: Model, metadataWire: boolean): 
 		if (part.type === "image") bytes += inlineImageBytes(part, model);
 	}
 	return bytes;
-}
-
-interface ImageBudgetState {
-	remainingDrops: number;
-	inlineBytes: number;
-	byteBudget: number;
-	model: Model;
-	/** {@link sendsComputerScreenshotMetadata} for `model`. */
-	metadataWire: boolean;
-	/** Messages whose images the byte clamp must not evict. */
-	kept?: ReadonlySet<Message>;
-	/** Where set, accrues the text bytes evicted computer screenshots send instead ({@link clampToolResultMessage}). */
-	fallbackTextBytes?: number;
-}
-
-function needsImageDrop(state: ImageBudgetState): boolean {
-	return state.remainingDrops > 0 || state.inlineBytes > state.byteBudget;
-}
-
-function clampContent(content: readonly UserContentBlock[], state: ImageBudgetState): UserContentBlock[] | undefined {
-	let clamped: UserContentBlock[] | undefined;
-	let dropped = 0;
-	for (let index = 0; index < content.length; index++) {
-		const part = content[index];
-		if (part.type === "image" && needsImageDrop(state)) {
-			const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : inlineImageBytes(part, state.model);
-			if (state.remainingDrops > 0 || (state.inlineBytes > state.byteBudget && bytes > 0)) {
-				clamped ??= content.slice(0, index);
-				if (state.remainingDrops > 0) state.remainingDrops--;
-				state.inlineBytes -= bytes;
-				dropped++;
-				continue;
-			}
-		}
-		clamped?.push(part);
-	}
-	if (!clamped) return undefined;
-	// An image-only message would otherwise go out empty; converters skip
-	// zero-block messages, silently losing the turn (e.g. an oversized pasted image).
-	if (clamped.length === 0) return [IMAGE_OMISSION];
-	// Kept text must not read as the whole result: say images were there.
-	clamped.push(omittedImages(dropped));
-	return clamped;
-}
-
-function clampUserMessage(message: UserMessage, state: ImageBudgetState): UserMessage {
-	if (!Array.isArray(message.content) || !needsImageDrop(state)) return message;
-	const content = clampContent(message.content, state);
-	return content ? { ...message, content, providerPayload: undefined } : message;
-}
-
-function clampDeveloperMessage(message: DeveloperMessage, state: ImageBudgetState): DeveloperMessage {
-	if (!Array.isArray(message.content) || !needsImageDrop(state)) return message;
-	const content = clampContent(message.content, state);
-	return content ? { ...message, content, providerPayload: undefined } : message;
-}
-
-/**
- * Most characters of an evicted computer result's text a metadata-screenshot route sends: without its screenshot the
- * Responses wire folds the result into a note truncated to this length (`appendResponsesToolResultMessages`,
- * `repairOrphanResponsesToolOutputs` in openai-shared.ts).
- */
-const COMPUTER_FALLBACK_TEXT_CHARS = 16_000;
-
-/**
- * Where the route sends a computer result's metadata screenshot, the result is that one image, never its content:
- * evicting it drops the metadata (and the unsent content images), and the result goes out as its remaining text led by
- * the omission note, as for an unreadable screenshot in {@link dropUnreadableContextImages}; the bytes of that newly
- * sent text accrue to `state.fallbackTextBytes`. Elsewhere the content is what is sent and clamped, and the unsent
- * metadata stays.
- */
-function clampToolResultMessage(message: ToolResultMessage, state: ImageBudgetState): ToolResultMessage {
-	if (!needsImageDrop(state)) return message;
-	const screenshot = sentScreenshotBytes(message, state.metadataWire);
-	if (screenshot === undefined) {
-		const content = clampContent(message.content, state);
-		return content ? { ...message, content } : message;
-	}
-	const bytes = state.byteBudget === Number.POSITIVE_INFINITY ? 0 : screenshot;
-	if (state.remainingDrops <= 0 && !(state.inlineBytes > state.byteBudget && bytes > 0)) return message;
-	if (state.remainingDrops > 0) state.remainingDrops--;
-	state.inlineBytes -= bytes;
-	const text = message.content.filter(part => part.type === "text");
-	// The note leads: the route sends this text truncated from the end.
-	const content = text.length > 0 ? [omittedImages(1), ...text] : [IMAGE_OMISSION];
-	if (state.fallbackTextBytes !== undefined) {
-		const sent = content
-			.map(part => part.text)
-			.join("\n")
-			.slice(0, COMPUTER_FALLBACK_TEXT_CHARS);
-		// The note's prefix, call id and truncation marker.
-		state.fallbackTextBytes += Buffer.byteLength(JSON.stringify(sent)) + 256;
-	}
-	return { ...message, content, providerMetadata: undefined };
-}
-
-function clampImages(context: Context, state: ImageBudgetState): Context {
-	const messages = context.messages.map(message => {
-		if (state.kept?.has(message)) return message;
-		switch (message.role) {
-			case "user":
-				return clampUserMessage(message, state);
-			case "developer":
-				return clampDeveloperMessage(message, state);
-			case "toolResult":
-				return clampToolResultMessage(message, state);
-			case "assistant":
-				return message;
-		}
-		return message;
-	});
-	return { ...context, messages };
-}
-
-/** Default {@link steppedExcess} step: a quarter of the budget (`images.evictionStep`). */
-export const DEFAULT_EVICTION_STEP_PERCENT = 25;
-
-/**
- * How much to evict for an `excess` over `budget`: rounded up to steps of `stepPercent` of the
- * budget. The clamps drop the oldest images, so while new images add less than a step the same
- * prefix stays dropped and every request extends the previous one; the sent prefix moves once per
- * step instead of once per image. `0` evicts exactly the excess.
- */
-export function steppedExcess(excess: number, budget: number, stepPercent = DEFAULT_EVICTION_STEP_PERCENT): number {
-	const step = Math.max(1, Math.floor((budget * Math.max(0, stepPercent)) / 100));
-	return Math.ceil(excess / step) * step;
-}
-
-/**
- * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap,
- * evicting in {@link steppedExcess} steps.
- *
- * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
- * budget is always fully spendable and the clamp never evicts an input image
- * on behalf of a model output.
- */
-export function clampProviderContextImages(
-	context: Context,
-	model: Model,
-	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
-): Context {
-	if (!model.input.includes("image")) return context;
-	const metadataWire = sendsComputerScreenshotMetadata(model);
-	const totalImages = countImages(context, metadataWire);
-	const budget = providerImageBudget(model);
-	if (totalImages <= budget) return context;
-	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
-	return clampImages(context, {
-		remainingDrops,
-		inlineBytes: 0,
-		byteBudget: Number.POSITIVE_INFINITY,
-		model,
-		metadataWire,
-	});
-}
-
-/**
- * Messages whose inline images a host with a `request-body-byte-limit` keeps past the byte budget: the newest user
- * message (summary archives excluded) and the newest tool result carrying inline image bytes, newest first, each only
- * while the kept images still fit `imageRoom`, the limit less the request's other serialized bytes. The clamp evicts
- * everything else oldest-first, as on other hosts.
- */
-function newestImageMessages(
-	context: Context,
-	model: Model,
-	metadataWire: boolean,
-	imageRoom: number | undefined,
-): Set<Message> {
-	const kept = new Set<Message>();
-	if (imageRoom === undefined || imageRoom <= 0) return kept;
-	let user: Message | undefined;
-	let toolResult: Message | undefined;
-	let bytes = 0;
-	for (let index = context.messages.length - 1; index >= 0 && !(user && toolResult); index--) {
-		const message = context.messages[index];
-		if (!Array.isArray(message.content)) continue;
-		const isUser = !user && message.role === "user" && message.historyRewriteAt === undefined;
-		if (!isUser && (toolResult || message.role !== "toolResult")) continue;
-		const messageBytes = sentImageBytes(message, model, metadataWire);
-		if (isUser) user = message;
-		else if (messageBytes > 0) toolResult = message;
-		else continue;
-		if (messageBytes === 0 || bytes + messageBytes > imageRoom) continue;
-		bytes += messageBytes;
-		kept.add(message);
-	}
-	return kept;
 }
 
 /**
@@ -385,82 +179,53 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 	);
 }
 
-/**
- * Drops oldest inline image blocks so their base64 fits the deployment's request-body budget: its inline-image byte
- * budget and, where the host sets a `request-body-byte-limit`, what the request's other bytes leave of that limit.
- * Runs after URL/provider-file decoration: blocks the provider receives as references carry no inline bytes.
- */
-export function clampProviderContextImageBytes(
-	context: Context,
-	model: Model,
-	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
-): Context {
-	if (!model.input.includes("image")) return context;
-	const budgetedHost = reachesBudgetedHost(model);
-	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
-	if (byteBudget === undefined) return context;
-	const metadataWire = sendsComputerScreenshotMetadata(model);
-	let inlineBytes = 0;
-	// Assistant images are model outputs no serializer replays (see countImages): never charged.
-	for (const message of context.messages) {
-		if (message.role !== "assistant") inlineBytes += sentImageBytes(message, model, metadataWire);
-	}
-	if (inlineBytes === 0) return context;
-	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);
-	if (bodyLimit === undefined) {
-		if (inlineBytes <= byteBudget) return context;
-		const target = Math.max(
-			0,
-			inlineBytes - steppedExcess(inlineBytes - byteBudget, byteBudget, evictionStepPercent),
-		);
-		return clampImages(context, { remainingDrops: 0, inlineBytes, byteBudget: target, model, metadataWire });
-	}
-	// Only what the other bytes leave of the body limit may hold images, whatever the image budget allows.
-	let imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(context, model, metadataWire);
-	let clamped = context;
-	for (;;) {
-		const budget = Math.min(byteBudget, imageRoom);
-		if (inlineBytes <= budget) return clamped;
-		const kept = newestImageMessages(clamped, model, metadataWire, imageRoom);
-		const state: ImageBudgetState = {
-			remainingDrops: 0,
-			inlineBytes,
-			byteBudget: Math.max(0, inlineBytes - steppedExcess(inlineBytes - budget, budget, evictionStepPercent)),
-			model,
-			metadataWire,
-			kept,
-			fallbackTextBytes: 0,
-		};
-		clamped = clampImages(clamped, state);
-		// Text that evicted computer screenshots send instead shrinks the room: evict again while it crowds the rest.
-		if (!state.fallbackTextBytes) return clamped;
-		imageRoom -= state.fallbackTextBytes;
-		inlineBytes = state.inlineBytes;
-	}
+/** Hard image-count limit for a real provider contract, or `undefined` for unknown/custom hosts. */
+export function providerImageHardLimit(model: Model): number | undefined {
+	if (!model.input.includes("image")) return undefined;
+	return resolveImageCountBudget(model, reachesBudgetedHost(model));
 }
 
 /**
- * Caps snapcompact archive frames at `model`'s frame payload budget.
- *
- * The archive is sized when the agent context is built, for the model active then. A later switch to a host with a
- * smaller budget (`/model`, cycling, retry and role fallbacks, prewalk hand-offs, context promotion, an advisor on
- * another host) would otherwise resend the larger archive, and hosts without an inline byte budget have no other clamp.
- * Archive frames are the images of summary (rewritten-history) user messages.
+ * Refuse a request whose outgoing context exceeds a known provider's hard
+ * image-count or inline-image/body limit. Never drops or rewrites history:
+ * the caller decides how to present the refusal, and `/snapcompact` remains
+ * the explicit way to commit a smaller archive.
  */
-export function capArchiveFrameBytes(context: Context, model: Model): Context {
-	const budget = frameDataBytesBudget(model);
-	let messages: Message[] | undefined;
-	for (let index = 0; index < context.messages.length; index++) {
-		const message = context.messages[index];
-		if (message.role !== "user" || message.historyRewriteAt === undefined || !Array.isArray(message.content)) {
-			continue;
+export function assertProviderContextImageLimits(context: Context, model: Model): void {
+	if (!model.input.includes("image")) return;
+	const metadataWire = sendsComputerScreenshotMetadata(model);
+	const countLimit = providerImageHardLimit(model);
+	if (countLimit !== undefined) {
+		const totalImages = countImages(context, metadataWire);
+		if (totalImages > countLimit) {
+			throw new Error(
+				`Provider image limit exceeded: ${totalImages} images exceeds the ${countLimit}-image limit for ${model.provider}/${model.id}. No images were removed; run /snapcompact to compact older history or remove attached images.`,
+			);
 		}
-		const content = capFrameDataBytes(message.content, budget);
-		if (content === message.content) continue;
-		messages ??= context.messages.slice();
-		messages[index] = { ...message, content };
 	}
-	return messages ? { ...context, messages } : context;
+	const budgetedHost = reachesBudgetedHost(model);
+	const byteBudget = resolveInlineImageByteBudget(model, budgetedHost);
+	const bodyLimit = resolveRequestBodyByteLimit(model, budgetedHost);
+	if (byteBudget === undefined && bodyLimit === undefined) return;
+	let inlineBytes = 0;
+	for (const message of context.messages) {
+		if (message.role !== "assistant") inlineBytes += sentImageBytes(message, model, metadataWire);
+	}
+	if (inlineBytes === 0) return;
+	if (byteBudget !== undefined && inlineBytes > byteBudget) {
+		throw new Error(
+			`Provider image payload limit exceeded: ${inlineBytes} inline image bytes exceeds the ${byteBudget}-byte budget for ${model.provider}/${model.id}. No images were removed; run /snapcompact to compact older history or remove attached images.`,
+		);
+	}
+	if (bodyLimit !== undefined) {
+		const imageRoom = bodyLimit - REQUEST_ENVELOPE_BYTES - otherRequestBytes(context, model, metadataWire);
+		const limit = Math.min(byteBudget ?? Number.POSITIVE_INFINITY, Math.max(0, imageRoom));
+		if (inlineBytes > limit) {
+			throw new Error(
+				`Provider request body limit exceeded: ${inlineBytes} inline image bytes do not fit the ${bodyLimit}-byte request limit for ${model.provider}/${model.id}. No images were removed; run /snapcompact to compact older history or remove attached images.`,
+			);
+		}
+	}
 }
 
 /**

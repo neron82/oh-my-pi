@@ -17,7 +17,6 @@ import type { Settings } from "../config/settings";
 import { daemonClient } from "../daemon/client";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
-import { clampProviderContextImageBytes } from "../session/provider-image-budget";
 import { lineReader } from "../utils/line-reader";
 import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
@@ -591,14 +590,9 @@ export class ImageUrlService {
 	 * Decorate images in configured backend order. The first source that can
 	 * represent an image wins; provider-native upload failures continue into
 	 * the following URL destinations without changing the session context.
-	 * `onSentFormsMoved` moves `sentFormEpoch` (a sanctioned prefix move) and returns the new epoch.
+	 * `sentFormEpoch` keeps each image's first sent form until the epoch moves.
 	 */
-	async decorateContext(
-		context: Context,
-		model: Model,
-		sentFormEpoch?: number,
-		onSentFormsMoved?: () => number,
-	): Promise<Context> {
+	async decorateContext(context: Context, model: Model, sentFormEpoch?: number): Promise<Context> {
 		if (!contextHasImages(context)) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
@@ -619,18 +613,7 @@ export class ImageUrlService {
 				`range:${position}:${this.#configs.length}`,
 			);
 		}
-		if (sentFormEpoch !== undefined) {
-			const kept = this.#keepSentForms(decorated, model, sentFormEpoch);
-			// Images kept inline that now have a reference would push the request over the provider's
-			// byte budget, and the clamp would drop images and move the prefix anyway: send the
-			// references instead, and keep those from here on: recorded in the epoch the move opens, which
-			// the next request reads.
-			if (kept !== decorated && clampProviderContextImageBytes(kept, model) !== kept) {
-				this.#recordSentForms(decorated, model, onSentFormsMoved?.() ?? sentFormEpoch);
-			} else {
-				decorated = kept;
-			}
-		}
+		if (sentFormEpoch !== undefined) decorated = this.#keepSentForms(decorated, model, sentFormEpoch);
 		await this.#recordSavings(context, decorated, model);
 		return decorated;
 	}
@@ -638,20 +621,6 @@ export class ImageUrlService {
 	#sentFormKey(model: Model, block: ImageContent): string {
 		// Per model, like its head and epoch: a switch back to a warm model resends what it cached.
 		return `${model.provider}\0${model.id}\0${block.mimeType}\0${Bun.hash(block.data)}`;
-	}
-
-	/** Records every image's form in `context` as the one it was sent with in `epoch`. */
-	#recordSentForms(context: Context, model: Model, epoch: number): void {
-		mapContextImages(context, block => {
-			if (block.data) {
-				this.#sentForms.set(this.#sentFormKey(model, block), {
-					epoch,
-					url: block.url,
-					providerFile: block.providerFile,
-				});
-			}
-			return block;
-		});
 	}
 
 	/**

@@ -1,11 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
-import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { ImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
 import { wrapStreamFnWithBlobUrlFallback } from "@oh-my-pi/pi-coding-agent/blob-broker/stream-fallback";
 
@@ -121,7 +119,7 @@ describe("provider-file stream fallback", () => {
 		expect(service.fallbacks).toEqual(expected.slice(0, -1));
 	});
 
-	it("limits restored inline screenshot bytes before retrying a failed URL request", async () => {
+	it("retries a failed URL request inline without dropping any screenshot history", async () => {
 		const anthropicModel = buildModel({
 			id: "claude-sonnet-4-5",
 			name: "Claude Sonnet",
@@ -134,13 +132,8 @@ describe("provider-file stream fallback", () => {
 			contextWindow: 1_000_000,
 			maxTokens: 4096,
 		});
-		// Sized from the budget the clamp reads for this model, so a change to the catalog value moves the case with
-		// it: the budget holds at most `withinBudget` screenshots, and the context carries 16 more.
-		const byteBudget = resolveInlineImageByteBudget(anthropicModel, reachesBudgetedHost(anthropicModel));
-		if (byteBudget === undefined) throw new Error(`${anthropicModel.id} has no inline image byte budget`);
-		const screenshot = "A".repeat(Math.floor(byteBudget / 224));
-		const withinBudget = Math.floor(byteBudget / screenshot.length);
-		const ids = Array.from({ length: withinBudget + 16 }, (_, index) => `call-${index}`);
+		const screenshot = "A".repeat(1_000_000);
+		const ids = Array.from({ length: 8 }, (_, index) => `call-${index}`);
 		const context: Context = {
 			messages: ids.map((toolCallId, index) => ({
 				role: "toolResult",
@@ -162,13 +155,10 @@ describe("provider-file stream fallback", () => {
 		expect(await eventTypes(await wrapped(anthropicModel, context))).toEqual(["start", "done"]);
 		expect(attempts).toHaveLength(2);
 		const retried = attempts[1];
-		// The retry drops the oldest screenshots until the rest fit; the host's body limit may drop a few more.
 		const kept =
 			retried?.messages.flatMap(message =>
 				message.role === "toolResult" && message.content[0]?.type === "image" ? [message.toolCallId] : [],
 			) ?? [];
-		expect(kept.length).toBeGreaterThan(0);
-		expect(kept.length).toBeLessThanOrEqual(withinBudget);
-		expect(kept).toEqual(ids.slice(ids.length - kept.length));
+		expect(kept).toEqual(ids);
 	});
 });

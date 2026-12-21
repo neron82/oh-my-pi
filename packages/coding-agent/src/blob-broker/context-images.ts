@@ -97,9 +97,8 @@ export function contextHasImages(context: Context): boolean {
 /**
  * Rewrite a decorated context back to pure inline base64 for a provider
  * retry: URLs are dropped, and URL-only placeholder blocks (lazy frames with
- * empty `data`) are filled through `resolveData`. A placeholder whose bytes
- * cannot be produced becomes a text note rather than an empty image the
- * provider would reject.
+ * empty `data`) are filled through `resolveData`. If recovery cannot carry
+ * every image, refuse the retry instead of sending a different history.
  */
 export async function inlineContextImages(
 	context: Context,
@@ -118,7 +117,9 @@ export async function inlineContextImages(
 					if (rest.data.length > 0) return rest;
 					const data = await resolveData(block);
 					if (data) return { ...rest, data };
-					return { type: "text", text: "[image unavailable: render source expired]" };
+					throw new Error(
+						"Cannot retry this image request inline: the image source is unavailable. No images were removed.",
+					);
 				}),
 			);
 			if (!contentChanged) return message;

@@ -5892,10 +5892,9 @@ export class SessionMaintenance {
 	 * Tier 1 — `shake("elide")` reaches INSIDE that tail: heavy tool-result /
 	 * block content is offloaded to one `local://N.log` spill behind a recoverable
 	 * placeholder. Skipped when this pass already ran a shake (`skipElide`).
-	 * Tier 2 — `dropImages()`: the manual `/shake images` remedy, automated.
-	 * Image blocks are stripped from the branch; unlike elided text they are NOT
-	 * artifact-recoverable, so this tier only runs once elide has failed the
-	 * progress re-test.
+	 * Attached images are never dropped automatically here; `/shake images`
+	 * remains an explicit user edit, and `/snapcompact` remains the committed
+	 * archive path.
 	 *
 	 * Each tier that rewrote history re-anchors the in-flight context snapshot,
 	 * then the caller's progress predicate is re-tested; the first tier that
@@ -5948,25 +5947,6 @@ export class SessionMaintenance {
 				);
 				return true;
 			}
-		}
-		if (signal.aborted) return false;
-		let imagesDropped = 0;
-		try {
-			imagesDropped = (await this.#host.dropImages()).removed;
-			if (imagesDropped > 0) this.#host.rebaseAfterCompaction();
-		} catch (error) {
-			logger.warn("Dead-end image-drop rescue failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-		if (imagesDropped > 0 && options.hasProgress()) {
-			const elidedPart = elided > 0 ? `${this.#describeElideRescue(elided, elidedTokens, elideSink)} and ` : "";
-			this.#host.emitNotice(
-				"info",
-				`Compaction dead-end recovery: ${elidedPart}dropped ${imagesDropped} attached image${imagesDropped === 1 ? "" : "s"} so maintenance could make progress.`,
-				"compaction",
-			);
-			return true;
 		}
 		return false;
 	}

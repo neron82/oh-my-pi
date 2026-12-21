@@ -9,7 +9,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
-import { clampProviderContextImageBytes } from "../session/provider-image-budget";
+import { assertProviderContextImageLimits } from "../session/provider-image-budget";
 import { contextHasImageUrls, contextHasProviderFiles } from "./context-images";
 import type { ImageUrlService } from "./service";
 
@@ -22,14 +22,12 @@ function imageSource(context: Context): ImageSource {
 
 /**
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
- * is consulted per request so live settings changes swap the service;
- * `evictionStepPercent` (`images.evictionStep`, read per retry) sizes the
- * byte-budget clamp of a retry, as it does the first request's.
+ * is consulted per request so live settings changes swap the service. Retries
+ * change only the image transport form; they never shorten or evict history.
  */
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
 	resolveBroker: () => ImageUrlService | undefined,
-	evictionStepPercent?: () => number,
 ): StreamFn {
 	return (model, context, options) => {
 		if (!contextHasProviderFiles(context) && !contextHasImageUrls(context)) return base(model, context, options);
@@ -64,13 +62,10 @@ export function wrapStreamFnWithBlobUrlFallback(
 						event.error.stopReason === "error" &&
 						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
 					) {
-						const fallback = clampProviderContextImageBytes(
-							await broker.fallbackContext(attemptContext, model),
-							model,
-							evictionStepPercent?.(),
-						);
+						const fallback = await broker.fallbackContext(attemptContext, model);
 						const fallbackSource = imageSource(fallback);
 						if (source !== "inline" && fallbackSource !== source) {
+							assertProviderContextImageLimits(fallback, model);
 							logger.warn("blob-broker: provider rejected image source; retrying with fallback", {
 								provider: model.provider,
 								model: model.id,

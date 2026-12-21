@@ -979,25 +979,22 @@ describe("AgentSession auto-compaction progress guard", () => {
 			expect(lastCompaction()?.warning).toBe(notices()[0].message);
 		});
 
-		it("auto-continues (no warning) when the image-drop tier frees an image-only tail", async () => {
-			// Elide cannot touch images, so the second tier drops attached images.
+		it("warns instead of automatically dropping images when elide cannot free an image-only tail", async () => {
+			// Automatic dead-end recovery never evicts attached images; /shake images stays explicit.
 			activateOngoingGoal("image-drop-rescue");
 			const { prompt } = spyLoop();
-			const free = residualUntilFreed();
+			residual(190_000);
 			vi.spyOn(session, "shake").mockResolvedValue(ELIDE_NOTHING);
-			const dropImages = vi.spyOn(session, "dropImages").mockImplementation(async () => {
-				free();
-				return { removed: 2, tokensFreed: 0 };
-			});
+			const dropImages = vi.spyOn(session, "dropImages");
 			const notices = collectNotices();
 
 			await endTurn(highUsage());
 
-			expect(dropImages).toHaveBeenCalledTimes(1);
-			expect(prompt).toHaveBeenCalledTimes(1);
-			expect(notices()).toHaveLength(0);
-			expect(notices("dropped 2 attached images")).toMatchObject([{ level: "info" }]);
-			expect(lastCompaction()?.warning).toBeUndefined();
+			expect(dropImages).not.toHaveBeenCalled();
+			expect(prompt).not.toHaveBeenCalled();
+			expect(notices()).toMatchObject([{ level: "warning" }]);
+			expect(notices("dead-end recovery")).toHaveLength(0);
+			expect(lastCompaction()?.warning).toBe(notices()[0].message);
 		});
 
 		it("re-prepares and compacts after a shake rescue frees the un-summarizable tail (#4786)", async () => {

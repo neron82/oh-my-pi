@@ -159,7 +159,7 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		);
 	});
 
-	it("caps maxFrames at the provider image budget so unknown gateways do not archive frames the send path will drop", async () => {
+	it("uses the fallback frame count when committing Snapcompact on an unknown gateway", async () => {
 		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
 
 		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);

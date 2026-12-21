@@ -271,12 +271,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
-import {
-	capArchiveFrameBytes,
-	clampProviderContextImageBytes,
-	clampProviderContextImages,
-	dropUnreadableContextImages,
-} from "./session/provider-image-budget";
+import { assertProviderContextImageLimits, dropUnreadableContextImages } from "./session/provider-image-budget";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -502,7 +497,6 @@ import {
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
-	cfgImagesEvictionStep,
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
 	cfgStartupQuiet,
@@ -5423,9 +5417,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return wrapSteeringForModel(withContext);
 		};
 		// Per-request provider-context transforms. Obfuscate FIRST so secrets are
-		// redacted from text before snapcompact rasterizes it into PNG frames. Clamp
-		// to the provider budget before normalizing decoder-incompatible images so
-		// dropped historical images never pay a transcode cost.
+		// redacted from text before snapcompact rasterizes it into PNG frames.
 		// URL-mirrored images: providers that fetch image URLs get a broker URL
 		// instead of inline base64. Decoration runs LAST among image transforms so
 		// the served bytes are exactly the bytes that would have shipped inline.
@@ -5448,9 +5440,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				},
 				get shape() {
 					return cfgSnapcompactShape.get(settings);
-				},
-				get evictionStepPercent() {
-					return cfgImagesEvictionStep.get(settings);
 				},
 			},
 			// Journal the tokens each imaged tool result keeps off the wire
@@ -5480,10 +5469,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
 				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
-				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
-				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
-				transformed = clampProviderContextImages(transformed, transformModel, cfgImagesEvictionStep.get(settings));
 				transformed = await normalizeProviderContextImagesForModel(
 					transformed,
 					transformModel,
@@ -5493,22 +5479,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				// Switching kept-inline images to references over the byte budget is a sanctioned prefix move.
 				transformed = await blobBroker.decorateContext(
 					transformed,
 					transformModel,
 					session?.sentFormEpochFor(transformModel) ?? 0,
-					() => {
-						session?.notePrefixRewrite(transformModel);
-						return session?.sentFormEpochFor(transformModel) ?? 0;
-					},
 				);
-				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
-				transformed = clampProviderContextImageBytes(
-					transformed,
-					transformModel,
-					cfgImagesEvictionStep.get(settings),
-				);
+				// Real provider limits refuse before sending; history is never evicted to fit.
+				assertProviderContextImageLimits(transformed, transformModel);
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
@@ -5596,7 +5573,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				),
 			),
 			() => blobBroker.current,
-			() => cfgImagesEvictionStep.get(settings),
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK

@@ -120,6 +120,7 @@
 		"packages/coding-agent/test/session/dump-all-archive.test.ts",
 		"packages/coding-agent/test/session/image-input-rejection.test.ts",
 		"packages/coding-agent/test/session/llm-request-dump-sidecar.test.ts",
+		"packages/coding-agent/test/session/provider-image-append-only.test.ts",
 		"packages/coding-agent/test/session/session-dump-format.test.ts",
 		"packages/coding-agent/test/status-line-usage-line.test.ts",
 		"packages/coding-agent/test/task/prompt-cache-forks.test.ts",

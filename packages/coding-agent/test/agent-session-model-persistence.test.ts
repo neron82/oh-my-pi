@@ -570,7 +570,7 @@ describe("AgentSession model persistence", () => {
 		};
 		await active.agent.continue();
 
-		// The agent keeps the archive it was built with; only the request is capped.
+		// The agent keeps the archive it was built with; live model switches do not trim sent history.
 		expect(active.messages.find(message => message.role === "compactionSummary")).toBe(summary);
 		const requestSummary = request?.messages.find(
 			message => message.role === "user" && message.historyRewriteAt !== undefined,
@@ -582,12 +582,11 @@ describe("AgentSession model persistence", () => {
 	}
 
 	it.each([
-		["setModel", 1, getBundledModel("openrouter", "anthropic/claude-sonnet-4.5")],
-		["setModelTemporary", 1, getBundledModel("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")],
-		// Between official Anthropic models the byte budget stays, so every frame is kept.
+		["setModel", 3, getBundledModel("openrouter", "anthropic/claude-sonnet-4.5")],
+		["setModelTemporary", 3, getBundledModel("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0")],
 		["setModel", 3, anthropic("claude-sonnet-4-5-20250929")],
 	] as const)(
-		"after %s from the official Anthropic API the next request carries %d archive frame(s)",
+		"after %s from the official Anthropic API the next request keeps %d committed archive frame(s)",
 		async (switchPath, count, target) => {
 			const frames = await archiveFramesAfterSwitch(target!, (active, model) =>
 				switchPath === "setModel"
@@ -596,9 +595,6 @@ describe("AgentSession model persistence", () => {
 			);
 
 			expect(frames).toHaveLength(count);
-			// A host without a byte budget gets only the newest frame, within the default budget.
-			if (count === 1)
-				expect(frames[0]!.data.length).toBeLessThanOrEqual(snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET);
 		},
 	);
 

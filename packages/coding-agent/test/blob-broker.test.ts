@@ -291,7 +291,7 @@ describe("ImageUrlService", () => {
 			);
 		});
 
-		it("sends references instead of inline images the byte budget would drop", async () => {
+		it("keeps already-sent inline forms instead of switching or dropping images over the byte budget", async () => {
 			const { service, upload } = uploadingService();
 			// The official Anthropic endpoint takes 120 MB of inline images per request.
 			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
@@ -318,17 +318,27 @@ describe("ImageUrlService", () => {
 				undefined,
 				FILE,
 			]);
-			// Uploads go down again: the next image goes inline too, and three inline images exceed the budget.
+			// Uploads go down again: the next images go inline too. The request now exceeds the official
+			// endpoint's inline byte budget, but the decorator never rewrites sent forms or drops images;
+			// the request-time hard-limit check is what refuses that request.
 			upload.landed = false;
 			await service.decorateContext(turns(4), official, 0);
-			// Kept inline they would still exceed it, and the clamp would drop one: every image switches
-			// to its reference instead, and keeps it.
 			upload.landed = true;
-			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
-			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+			]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([
+				undefined,
+				undefined,
+				undefined,
+				undefined,
+			]);
 		});
 
-		it("keeps the forms of a byte-budget switch in the epoch the switch opens", async () => {
+		it("keeps sent forms stable across a byte-budget overrun without moving the epoch", async () => {
 			// Uploads land per image: one is attached once its first four base64 characters are in `landed`.
 			const landed = new Set<string>();
 			const providerFiles = {
@@ -365,29 +375,28 @@ describe("ImageUrlService", () => {
 						? message.content.flatMap(block => (block.type === "image" ? [block.providerFile] : []))
 						: [],
 				);
-			let epoch = 0;
-			const moved = () => ++epoch;
+			const epoch = 0;
 			// Two images go inline while uploads are down.
-			await service.decorateContext(turns(2), official, epoch, moved);
-			// The first three uploads land; kept inline, the four images exceed the budget, so the request
-			// switches to references and moves the epoch. The fourth, with no upload yet, stays inline.
+			await service.decorateContext(turns(2), official, epoch);
+			// The first three uploads land; the four images exceed the budget, but earlier inline forms stay
+			// inline. The third is new here so its sent form becomes the reference; the fourth stays inline.
 			for (const index of [0, 1, 2]) landed.add(big(index).slice(0, 4));
-			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
-				FILE,
-				FILE,
+			expect(sentFiles(await service.decorateContext(turns(4), official, epoch))).toEqual([
+				undefined,
+				undefined,
 				FILE,
 				undefined,
 			]);
-			expect(epoch).toBe(1);
-			// Its upload lands later: the next request, in the new epoch, still sends it inline.
+			expect(epoch).toBe(0);
+			// The fourth's upload lands later; its first sent form was inline, so it stays inline.
 			landed.add(big(3).slice(0, 4));
-			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
-				FILE,
-				FILE,
+			expect(sentFiles(await service.decorateContext(turns(4), official, epoch))).toEqual([
+				undefined,
+				undefined,
 				FILE,
 				undefined,
 			]);
-			expect(epoch).toBe(1);
+			expect(epoch).toBe(0);
 		});
 
 		it("switches to the renewed URL once the URL first sent has expired", async () => {
@@ -619,8 +628,8 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 		expect(service.isQuarantined("anthropic")).toBe(true);
 	});
 
-	it("clamps the inline retry with the configured eviction step", async () => {
-		// The official Anthropic endpoint takes 120 MB of inline images: five 25 MB images exceed it by 5 MB.
+	it("refuses an oversized inline retry rather than dropping screenshots from the failed URL request", async () => {
+		// Five 25 MB images exceed the official Anthropic inline budget.
 		const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
 		const data = "A".repeat(25_000_000);
 		const context: Context = {
@@ -631,6 +640,8 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 			})),
 		};
 		const done = message("stop");
+		const service = makeService();
+		const calls: Context[] = [];
 		const responses: AssistantMessageEvent[][] = [
 			[{ type: "start", partial: message("error", "") }, failure("Could not fetch image")],
 			[
@@ -638,27 +649,16 @@ describe("wrapStreamFnWithBlobUrlFallback", () => {
 				{ type: "done", reason: "stop", message: done },
 			],
 		];
-		const retriedImages = async (evictionStep: number) => {
-			const service = makeService();
-			const calls: Context[] = [];
-			const base = (_model: Model, sent: Context) => {
-				const stream = new AssistantMessageEventStream();
-				for (const event of responses[calls.push(sent) - 1]) stream.push(event);
-				return stream;
-			};
-			const wrapped = wrapStreamFnWithBlobUrlFallback(
-				base as never,
-				() => service,
-				() => evictionStep,
-			);
-			await (await wrapped(official, context, undefined)).result();
-			return calls[1].messages.filter(
-				sent => Array.isArray(sent.content) && sent.content.some(block => block.type === "image"),
-			).length;
+		const base = (_model: Model, sent: Context) => {
+			const stream = new AssistantMessageEventStream();
+			for (const event of responses[calls.push(sent) - 1]) stream.push(event);
+			return stream;
 		};
-		// A zero step drops only the excess (one image); the default 25% step drops a quarter of the budget.
-		expect(await retriedImages(0)).toBe(4);
-		expect(await retriedImages(25)).toBe(3);
+		const before = structuredClone(context);
+		const wrapped = wrapStreamFnWithBlobUrlFallback(base as never, () => service);
+		await expect((await wrapped(official, context, undefined)).result()).rejects.toThrow(/\/snapcompact/);
+		expect(calls).toHaveLength(1);
+		expect(context).toEqual(before);
 	});
 
 	it("hands a context overflow back without an inline retry", async () => {

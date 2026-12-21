@@ -15,15 +15,7 @@
  */
 
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type {
-	Context,
-	ImageContent,
-	Message,
-	Model,
-	TextContent,
-	UserContentBlock,
-	UserMessage,
-} from "@oh-my-pi/pi-ai";
+import type { Context, ImageContent, Model, TextContent, UserContentBlock, UserMessage } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import {
 	HL_FILE_HASH_LENGTH,
@@ -43,7 +35,7 @@ import systemFramesNote from "../prompts/system/snapcompact-system-frames-note.m
 import systemStub from "../prompts/system/snapcompact-system-stub.md" with { type: "text" };
 import toolResultNote from "../prompts/system/snapcompact-toolresult-note.md" with { type: "text" };
 import { BRACKET_CONTEXT_ELLIPSIS } from "../tools/read-format";
-import { steppedExcess } from "./provider-image-budget";
+import { providerImageHardLimit } from "./provider-image-budget";
 
 export type SnapcompactSystemPromptMode = "none" | "agents-md" | "all";
 
@@ -52,8 +44,6 @@ export interface SnapcompactInlineOptions {
 	renderToolResults: boolean;
 	/** Frame variant override; `"auto"`/omitted picks the provider's eval winner. */
 	shape?: snapcompact.ShapeVariantName | "auto";
-	/** Percent of the image cap swaps are given back in when images push them over it (`images.evictionStep`). */
-	evictionStepPercent?: number;
 }
 
 /**
@@ -67,11 +57,10 @@ export type SnapcompactSavingsSink = (
 	model: Model,
 ) => void;
 
-// Per-deployment image-count budgets come from the catalog via @oh-my-pi/snapcompact
-// (`providerImageBudget`): snapcompact frames are 1568px (<2000px) so
-// dimension/size limits never bind; only COUNT does. Once the budget is
-// spent by already-attached archive/system-prompt images, tool results ship
-// verbatim as text.
+// Hard image-count limits come from real provider contracts (`providerImageHardLimit`);
+// unknown/custom hosts have no count cap here. Snapcompact frames are 1568px (<2000px)
+// so dimension/size limits never bind; once a real count limit leaves no room for a
+// swap, the tool result ships verbatim as text. Previously sent swaps are never retracted.
 const MAX_SYSTEM_PROMPT_FRAMES = 6;
 /** Tool results under this many tokens are never rasterized — the swap can't
  *  save enough to justify trading crisp text for an image. */
@@ -272,7 +261,7 @@ export interface InlineSystemPromptCandidate {
 export interface InlinePlanInput {
 	options: SnapcompactInlineOptions;
 	shape: snapcompact.Shape;
-	/** Provider per-request image cap (`providerImageBudget`). */
+	/** Hard provider per-request image cap, or `Infinity` for unknown/custom hosts. */
 	imageLimit: number;
 	/** Images already in the context, across all messages. */
 	existingImages: number;
@@ -291,14 +280,6 @@ export interface InlineSwapPlan {
 	toolResults: Array<{ id: string; textTokens: number; frames: number }>;
 	/** Set when the system prompt should swap to frames (claims frames before any tool result). */
 	systemPrompt: InlineSystemPromptCandidate | undefined;
-	/**
-	 * Swaps the provider-cap backstop gave back to text. An earlier request may
-	 * have sent them as frames, so the transform treats them as a history rewrite.
-	 */
-	retracted: {
-		toolResults: Array<{ id: string; frames: number }>;
-		systemPrompt: InlineSystemPromptCandidate | undefined;
-	};
 }
 
 /**
@@ -314,8 +295,8 @@ export interface InlineSwapPlan {
  *   included, and keeps that form while it stays in context;
  * - the system prompt, whose frames ride the first user message, claims its
  *   frames before any tool result;
- * - the only revision is the provider-cap backstop at the end, which the
- *   transform stamps as a history rewrite (`stampCapRetractions`).
+ * - there is no retraction pass: appending images never rewrites an earlier
+ *   swap. A real provider limit overrun is refused before sending.
  */
 export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 	const { imageLimit } = input;
@@ -352,116 +333,7 @@ export function planInlineSwaps(input: InlinePlanInput): InlineSwapPlan {
 		}
 	}
 
-	// Images that arrived after a swapped item (a pasted screenshot, an image
-	// tool result) can push the request over the cap. Give back the newest
-	// swaps first: reverting them to text keeps every real image, whereas the
-	// downstream clamp would drop the oldest ones. Frames are given back in
-	// quarter-cap steps (`steppedExcess`), so the next few images fit without
-	// retracting, and rewriting, another sent item each time.
-	const retracted: InlineSwapPlan["retracted"] = { toolResults: [], systemPrompt: undefined };
-	const over = input.existingImages + frames - imageLimit;
-	const step = input.options.evictionStepPercent;
-	const target = over > 0 ? imageLimit - (steppedExcess(over, imageLimit, step) - over) : imageLimit;
-	while (input.existingImages + frames > target) {
-		const swap = toolResults.pop();
-		if (!swap) break;
-		retracted.toolResults.push({ id: swap.id, frames: swap.frames });
-		frames -= swap.frames;
-	}
-	if (systemPrompt && input.existingImages + frames > imageLimit) {
-		retracted.systemPrompt = systemPrompt;
-		systemPrompt = undefined;
-	}
-
-	return { toolResults, systemPrompt, retracted };
-}
-
-/**
- * Stamp the cap backstop's retractions as a history rewrite, the way pruning
- * stamps `prunedAt`. A retracted item may have gone out as frames in an
- * earlier request, and signed thinking after it is bound to those bytes; the
- * stamp makes `transformMessages` drop that thinking instead of the provider
- * rejecting it. Each item's rewrite time is the message that retracted it:
- * the backstop is replayed on every prefix of the history (the request that
- * message arrived in), newest swaps first, so an item that survived an
- * earlier crossing gets the later message that pushed it out, and thinking
- * minted while it was still frames is dropped. Items with no assistant turn
- * between them and that message were never followed by thinking in their
- * framed form and stay unstamped.
- */
-function stampCapRetractions(
-	messages: Message[],
-	{
-		original,
-		plan,
-		scan,
-		imageLimit,
-		evictionStepPercent,
-	}: {
-		original: readonly Message[];
-		plan: InlineSwapPlan;
-		scan: InlineContextScan;
-		imageLimit: number;
-		evictionStepPercent: number | undefined;
-	},
-): boolean {
-	if (plan.retracted.toolResults.length === 0 && !plan.retracted.systemPrompt) return false;
-	const toolResultIndex = new Map(scan.toolResults.map(built => [built.candidate.id, built.index]));
-	// Every tool-result swap before the backstop ran, in context order. The
-	// first pass decides each item from what precedes it, so a prefix holds
-	// exactly the swaps at or before its end.
-	const swaps: Array<{ index: number; frames: number; retracted: boolean }> = [];
-	for (const swap of plan.toolResults) {
-		const index = toolResultIndex.get(swap.id);
-		if (index !== undefined) swaps.push({ index, frames: swap.frames, retracted: false });
-	}
-	for (const swap of plan.retracted.toolResults) {
-		const index = toolResultIndex.get(swap.id);
-		if (index !== undefined) swaps.push({ index, frames: swap.frames, retracted: true });
-	}
-	swaps.sort((a, b) => a.index - b.index);
-	const prompt = plan.systemPrompt ?? plan.retracted.systemPrompt;
-	const promptIndex = prompt ? scan.firstUserIndex : -1;
-
-	// Message index of each retracted item → index of the message that retracted it.
-	const retractedBy = new Map<number, number>();
-	let images = 0;
-	let next = 0;
-	for (let end = 0; end < original.length; end++) {
-		images += messageImageCount(original[end]);
-		if (prompt && end === promptIndex) images += prompt.frames;
-		while (next < swaps.length && swaps[next].index === end) images += swaps[next++].frames;
-		// Mirrors `planInlineSwaps`: tool results give back a stepped excess, the prompt only the real one.
-		let excess = images - imageLimit;
-		let toFree = excess > 0 ? steppedExcess(excess, imageLimit, evictionStepPercent) : excess;
-		for (let swap = next - 1; swap >= 0 && toFree > 0; swap--) {
-			toFree -= swaps[swap].frames;
-			excess -= swaps[swap].frames;
-			if (swaps[swap].retracted && !retractedBy.has(swaps[swap].index)) retractedBy.set(swaps[swap].index, end);
-		}
-		const promptSent = promptIndex >= 0 && promptIndex <= end;
-		if (excess > 0 && plan.retracted.systemPrompt && promptSent && !retractedBy.has(promptIndex)) {
-			retractedBy.set(promptIndex, end);
-		}
-	}
-
-	let stamped = false;
-	for (const [index, by] of retractedBy) {
-		if (!original.slice(index + 1, by).some(message => message.role === "assistant")) continue;
-		const rewriteAt = original[by].timestamp;
-		const message = messages[index];
-		if (message.role === "toolResult") {
-			messages[index] = { ...message, prunedAt: Math.max(message.prunedAt ?? rewriteAt, rewriteAt) };
-			stamped = true;
-		} else if (message.role === "user") {
-			messages[index] = {
-				...message,
-				historyRewriteAt: Math.max(message.historyRewriteAt ?? rewriteAt, rewriteAt),
-			};
-			stamped = true;
-		}
-	}
-	return stamped;
+	return { toolResults, systemPrompt };
 }
 
 // ============================================================================
@@ -653,7 +525,7 @@ export async function estimateInlineSavings(input: {
 
 	const shape = snapcompact.resolveShape(model, options.shape);
 	const tokenizer = new Tokenizer(model);
-	const imageLimit = snapcompact.providerImageBudget(model);
+	const imageLimit = providerImageHardLimit(model) ?? Number.POSITIVE_INFINITY;
 	const imageReadResults = snapcompact.readerImagesReadResults(model);
 	const scan = await scanInlineContext(input.messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 	const candidates = scan.toolResults.map(built => built.candidate);
@@ -777,7 +649,6 @@ export class SnapcompactInlineTransformer {
 			renderSystemPrompt: this.options.renderSystemPrompt,
 			renderToolResults: this.options.renderToolResults,
 			shape: this.options.shape,
-			evictionStepPercent: this.options.evictionStepPercent,
 		};
 		if (!options.renderToolResults) this.#toolCache.clear();
 		if (options.renderSystemPrompt === "none") this.#systemCache = undefined;
@@ -789,7 +660,7 @@ export class SnapcompactInlineTransformer {
 		const shape = snapcompact.resolveShape(model, options.shape);
 		const shapeKey = JSON.stringify(shape);
 		const tokenizer = new Tokenizer(model);
-		const imageLimit = snapcompact.providerImageBudget(model);
+		const imageLimit = providerImageHardLimit(model) ?? Number.POSITIVE_INFINITY;
 		const messages = [...context.messages];
 
 		// Tool-result candidates (in order) for the planner, plus the text/index
@@ -891,18 +762,6 @@ export class SnapcompactInlineTransformer {
 				systemPrompt = systemPromptTarget.replacement;
 				changed = true;
 			}
-		}
-
-		if (
-			stampCapRetractions(messages, {
-				original: context.messages,
-				plan,
-				scan,
-				imageLimit,
-				evictionStepPercent: options.evictionStepPercent,
-			})
-		) {
-			changed = true;
 		}
 
 		if (!changed) return context;

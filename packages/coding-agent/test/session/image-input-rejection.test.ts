@@ -1,25 +1,4 @@
-/**
- * Runtime image-capability correction for local backends.
- *
- * A locally served engine dies mid-decode instead of rejecting a request, so a
- * prompt it cannot serve fails *identically* on every replay — llama.cpp's
- * speculative-decoding draft path refuses any prompt carrying an image chunk,
- * which is how a snapcompact frame or a pasted screenshot wedges a session:
- * the retry budget is spent re-poisoning the server's slot cache while the turn
- * can never succeed.
- *
- * The contract this test defends: after the first such failure the session's
- * live model no longer declares image input, so every image gate — the
- * outbound scrub that keeps images off the wire, the snapcompact frame budget,
- * the attachment-description fallback — follows and the replay can succeed.
- *
- * The negative cases pin the two ways that correction must NOT fire: a hosted
- * provider's 5xx (a transient capacity event; withdrawing image input there
- * would silently drop what the user attached) and a local 5xx on a branch with
- * no images at all (nothing attributes the failure to image content). A local
- * 4xx is also left alone: that is a request verdict the backend reached on
- * purpose, not the mid-decode death this correction owns.
- */
+/** Local failures with images must be visible without disabling vision for the replay. */
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -134,15 +113,15 @@ describe("local backend image-input rejection", () => {
 		return { session, notices };
 	}
 
-	it("withdraws image input from a local backend that failed with images attached", async () => {
+	it("reports a local backend failure without withdrawing image input", async () => {
 		const model = visionModel("llama.cpp", "http://127.0.0.1:8080/v1");
 		expect(sendsImageInputOnWire(model)).toBe(true);
 
 		const { session, notices } = await runFailedTurn({ model, branchHasImage: true, status: 500 });
 
 		expect(session.model?.id).toBe(model.id);
-		expect(sendsImageInputOnWire(session.model as Model)).toBe(false);
-		expect(notices.some(message => message.includes("without images"))).toBe(true);
+		expect(sendsImageInputOnWire(session.model as Model)).toBe(true);
+		expect(notices.some(message => message.includes("Images were kept"))).toBe(true);
 		await session.dispose();
 	});
 
@@ -152,7 +131,7 @@ describe("local backend image-input rejection", () => {
 		const { session, notices } = await runFailedTurn({ model, branchHasImage: true, status: 500 });
 
 		expect(sendsImageInputOnWire(session.model as Model)).toBe(true);
-		expect(notices.some(message => message.includes("without images"))).toBe(false);
+		expect(notices.some(message => message.includes("Images were kept"))).toBe(false);
 		await session.dispose();
 	});
 

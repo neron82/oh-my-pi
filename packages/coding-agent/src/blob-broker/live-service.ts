@@ -45,14 +45,9 @@ export class LiveImageUrlService implements SnapcompactFrameSink {
 	}
 
 	/** Decorate `context` through the current service; identity when disabled. See the service for `sentFormEpoch`. */
-	async decorateContext(
-		context: Context,
-		model: Model,
-		sentFormEpoch?: number,
-		onSentFormsMoved?: () => number,
-	): Promise<Context> {
+	async decorateContext(context: Context, model: Model, sentFormEpoch?: number): Promise<Context> {
 		const service = this.#current;
-		return service ? service.decorateContext(context, model, sentFormEpoch, onSentFormsMoved) : context;
+		return service ? service.decorateContext(context, model, sentFormEpoch) : context;
 	}
 
 	/** Stop observing settings and shut down the current service. */

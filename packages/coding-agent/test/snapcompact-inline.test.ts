@@ -72,6 +72,7 @@ function makeModel(
 		input?: ("text" | "image")[];
 		api?: "anthropic-messages" | "google-generative-ai";
 		baseUrl?: string;
+		imageCountBudget?: number;
 	} = {},
 ) {
 	return buildModel({
@@ -85,6 +86,7 @@ function makeModel(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 200_000,
 		maxTokens: 8_192,
+		...(overrides.imageCountBudget !== undefined ? { imageCountBudget: overrides.imageCountBudget } : {}),
 	});
 }
 
@@ -602,15 +604,16 @@ describe("SnapcompactInlineTransformer", () => {
 		expect(result).toBe(context);
 	});
 
-	it("respects the per-provider image budget for unknown providers", async () => {
+	it("does not treat the unknown-provider fallback count as a hard inline-image cap", async () => {
 		const context: Context = {
 			messages: [userMessage("go"), ...[1, 2, 3, 4].map(n => toolResult(`call_${n}`, LARGE))],
 		};
-		// Unknown provider → budget 5; each LARGE needs 2 frames, so call_3 and call_4 stay text.
+		// Unknown provider has no hard count limit: all four large results may ship as frames.
 		const result = await transformer().transform(context, makeModel({ provider: "groq" }));
-		expect(imageCount(result)).toBeLessThanOrEqual(5);
-		expect(result.messages[3]).toBe(context.messages[3]);
-		expect(result.messages[4]).toBe(context.messages[4]);
+		expect(imageCount(result)).toBe(8);
+		for (const index of [1, 2, 3, 4]) {
+			expect(result.messages[index]).not.toBe(context.messages[index]);
+		}
 	});
 
 	it("truthfully skips swaps when source images consume the provider budget", async () => {
@@ -623,12 +626,12 @@ describe("SnapcompactInlineTransformer", () => {
 		const context: Context = {
 			systemPrompt: [LARGE],
 			messages: [
-				{ role: "user", content: [{ type: "text", text: "go" }, sourceImages[0]!], timestamp: 0 },
-				{ ...toolResult("call_mixed", LARGE), content: [{ type: "text", text: LARGE }, ...sourceImages.slice(1)] },
+				{ role: "user", content: [{ type: "text", text: "go" }, ...sourceImages], timestamp: 0 },
+				{ ...toolResult("call_mixed", LARGE), content: [{ type: "text", text: LARGE }] },
 				toolResult("call_newest", LARGE),
 			],
 		};
-		const model = makeModel({ provider: "groq" });
+		const model = makeModel({ provider: "groq", imageCountBudget: 5 });
 		const estimated = await estimate(options, model, context);
 		expect(estimated.toolResults).toMatchObject({ total: 2, swapped: 0, savedTokens: 0 });
 		expect(estimated.systemPrompt).toMatchObject({ applied: false, reason: "budget" });
@@ -636,10 +639,9 @@ describe("SnapcompactInlineTransformer", () => {
 		expect(await new SnapcompactInlineTransformer(options).transform(context, model)).toBe(context);
 	});
 
-	describe("cap retractions", () => {
-		const groq = makeModel({ provider: "groq" });
-
-		it("stamps a cap retraction of an already-sent result so thinking bound to its frames is dropped", async () => {
+	describe("append-only image swaps", () => {
+		it("keeps already-sent frames unchanged when new screenshots arrive, without retracting or stamping history", async () => {
+			const model = makeModel({ provider: "groq", imageCountBudget: 5 });
 			const stable = transformer();
 			const history: Message[] = [
 				{ ...userMessage("go"), timestamp: 1 },
@@ -648,71 +650,41 @@ describe("SnapcompactInlineTransformer", () => {
 				{ ...toolResult("call_2", LARGE), timestamp: 4 },
 				thinkingTurn(5, "done"),
 			];
-			const sent = await stable.transform({ messages: history }, groq);
+			const sent = await stable.transform({ messages: history }, model);
 			expect(imageCount({ messages: [sent.messages[1]!] })).toBe(2);
 			expect(imageCount({ messages: [sent.messages[3]!] })).toBe(2);
 
-			// Two pasted screenshots put the 5-image fallback cap at 6, so call_2 goes back to text.
-			const after = await stable.transform({ messages: [...history, paste(6), thinkingTurn(7, "seen")] }, groq);
+			// Two pasted screenshots push the request over the explicit 5-image limit. The
+			// transform must not retract the already-sent frames or mark history rewritten;
+			// the request-time hard-limit check refuses the over-limit request instead.
+			const after = await stable.transform({ messages: [...history, paste(6), thinkingTurn(7, "seen")] }, model);
 			expect(after.messages[1]).toEqual(sent.messages[1]);
-			expect(imageCount(after)).toBe(4);
-			const retracted = after.messages[3] as ToolResultMessage;
-			expect(retracted.content).toEqual(history[3]!.content as ToolResultMessage["content"]);
-			expect(retracted.prunedAt).toBe(6);
-			// A prefix-binding provider drops only the thinking minted against the frames.
-			expect(thinkingKept(after.messages)).toEqual({ 3: true, 5: false, 7: true });
+			expect(after.messages[3]).toEqual(sent.messages[3]);
+			expect(imageCount(after)).toBe(6);
+			expect((after.messages[1] as ToolResultMessage).prunedAt).toBeUndefined();
+			expect((after.messages[3] as ToolResultMessage).prunedAt).toBeUndefined();
+			expect(thinkingKept(after.messages)).toEqual({ 3: true, 5: true, 7: true });
 		});
 
-		it("stamps a result at the later crossing that retracted it, not the first", async () => {
-			const stable = transformer();
-			const history: Message[] = [
-				{ ...userMessage("go"), timestamp: 1 },
-				{ ...toolResult("call_a", LARGE), timestamp: 2 },
-				thinkingTurn(3),
-				{ ...toolResult("call_b", LARGE), timestamp: 4 },
-				thinkingTurn(5),
-			];
-			const sent = await stable.transform({ messages: history }, groq);
-			expect(imageCount(sent)).toBe(4);
-
-			// 2 + 2 frames + 2 screenshots > 5: only B reverts, A stays frames.
-			const firstCrossing = [...history, paste(6), thinkingTurn(7)];
-			const afterFirst = await stable.transform({ messages: firstCrossing }, groq);
-			expect(afterFirst.messages[1]).toEqual(sent.messages[1]);
-			expect((afterFirst.messages[3] as ToolResultMessage).prunedAt).toBe(6);
-
-			// Two more screenshots push A out too; thinking at 7 was minted against A's frames.
-			const afterSecond = await stable.transform({ messages: [...firstCrossing, paste(8), thinkingTurn(9)] }, groq);
-			expect(imageCount(afterSecond)).toBe(4);
-			expect((afterSecond.messages[1] as ToolResultMessage).prunedAt).toBe(8);
-			expect((afterSecond.messages[3] as ToolResultMessage).prunedAt).toBe(6);
-			expect(thinkingKept(afterSecond.messages)).toEqual({ 3: false, 5: false, 7: false, 9: true });
-		});
-
-		it("stamps a system-prompt retraction at its own crossing after a tool result's", async () => {
+		it("keeps a system prompt swap stable when later images arrive", async () => {
+			const model = makeModel({ provider: "groq", imageCountBudget: 5 });
 			const stable = transformer(EVERYTHING);
 			const history: Message[] = [
 				{ ...userMessage("go"), timestamp: 1 },
 				{ ...toolResult("call_a", LARGE), timestamp: 2 },
-				thinkingTurn(3),
+				thinkingTurn(3, "next"),
 			];
-			const send = (messages: Message[]) => stable.transform({ systemPrompt: [LARGE], messages }, groq);
+			const send = (messages: Message[]) => stable.transform({ systemPrompt: [LARGE], messages }, model);
 			const sent = await send(history);
 			expect(imageCount({ messages: [sent.messages[0]!] })).toBe(2);
 			expect(imageCount({ messages: [sent.messages[1]!] })).toBe(2);
 
-			// Prompt 2 + A 2 + 2 screenshots > 5: A reverts, the prompt keeps its frames.
-			const firstCrossing = [...history, paste(4), thinkingTurn(5)];
-			const afterFirst = await send(firstCrossing);
-			expect(afterFirst.messages[0]).toEqual(sent.messages[0]);
-			expect((afterFirst.messages[1] as ToolResultMessage).prunedAt).toBe(4);
-
-			// Prompt 2 + 4 screenshots > 5: the prompt reverts at the second paste.
-			const afterSecond = await send([...firstCrossing, paste(6), thinkingTurn(7)]);
-			expect(imageCount(afterSecond)).toBe(4);
-			expect((afterSecond.messages[0] as Extract<Message, { role: "user" }>).historyRewriteAt).toBe(6);
-			expect((afterSecond.messages[1] as ToolResultMessage).prunedAt).toBe(4);
-			expect(thinkingKept(afterSecond.messages)).toEqual({ 3: false, 5: false, 7: true });
+			const after = await send([...history, paste(4), thinkingTurn(5), paste(6), thinkingTurn(7)]);
+			expect(after.messages[0]).toEqual(sent.messages[0]);
+			expect(after.messages[1]).toEqual(sent.messages[1]);
+			expect((after.messages[0] as Extract<Message, { role: "user" }>).historyRewriteAt).toBeUndefined();
+			expect((after.messages[1] as ToolResultMessage).prunedAt).toBeUndefined();
+			expect(thinkingKept(after.messages)).toEqual({ 3: true, 5: true, 7: true });
 		});
 	});
 
@@ -730,8 +702,12 @@ describe("SnapcompactInlineTransformer", () => {
 				{ role: "user", content: [{ type: "text", text: "see this" }, screenshot], timestamp: 0 },
 			],
 		];
-		// Anthropic's 90-image cap never binds; the 5-image fallback cap makes prompt and results compete.
-		for (const model of [makeModel(), makeModel({ provider: "groq" })]) {
+		// Cover both a real provider cap and an explicit-capped custom host.
+		for (const model of [
+			makeModel(),
+			makeModel({ provider: "groq" }),
+			makeModel({ provider: "groq", imageCountBudget: 5 }),
+		]) {
 			const stable = new SnapcompactInlineTransformer(options);
 			const history: Message[] = [userMessage("start")];
 			let previous: Context | undefined;
@@ -748,7 +724,6 @@ describe("SnapcompactInlineTransformer", () => {
 					// The newest result is imaged on its first send.
 					expect(imageCount({ messages: [sent.messages[2]!] })).toBe(2);
 				}
-				expect(imageCount(sent)).toBeLessThanOrEqual(snapcompact.providerImageBudget(model));
 				previous = sent;
 			}
 		}
@@ -801,7 +776,7 @@ describe("planInlineSwaps", () => {
 		expect(plan.toolResults.map(swap => swap.id)).toEqual(["a", "c"]);
 	});
 
-	it("decides each item from the images before it and, over the cap, gives back the newest swaps first", () => {
+	it("decides each item from the images before it without retracting earlier swaps", () => {
 		const input = {
 			options: { renderSystemPrompt: "all" as const, renderToolResults: true },
 			shape,
@@ -827,15 +802,14 @@ describe("planInlineSwaps", () => {
 		expect(grown.systemPrompt).toEqual(first.systemPrompt);
 		expect(grown.toolResults.map(swap => swap.id)).toEqual(["a", "b"]);
 
-		// A screenshot after the swaps pushes the request over the cap: the
-		// newest swap gives its frames back, older decisions hold.
+		// A screenshot after the swaps pushes the request over the cap, but earlier
+		// swap decisions stay intact; the request validator refuses the overrun.
 		const overCap = planInlineSwaps({ ...input, existingImages: 1 });
 		expect(overCap.systemPrompt).toEqual(first.systemPrompt);
-		expect(overCap.toolResults.map(swap => swap.id)).toEqual(["a"]);
+		expect(overCap.toolResults.map(swap => swap.id)).toEqual(["a", "b"]);
 	});
 
-	it("retracts in quarter-cap steps so images arriving within a step retract nothing further", () => {
-		// Cap 20 → step 5; twenty 1-frame swaps fill it exactly.
+	it("never retracts earlier swaps when more existing images arrive", () => {
 		const input = {
 			options: toolOnly,
 			shape,
@@ -851,20 +825,10 @@ describe("planInlineSwaps", () => {
 			hasUserMessage: true,
 			imageReadResults: false,
 		};
-		const retractedFor = (existingImages: number) =>
-			planInlineSwaps({ ...input, existingImages }).retracted.toolResults.map(swap => swap.id);
-		const kept = (existingImages: number) =>
-			planInlineSwaps({ ...input, existingImages }).toolResults.map(swap => swap.id);
-
-		expect(retractedFor(0)).toEqual([]);
-		const firstStep = ["t19", "t18", "t17", "t16", "t15"];
-		// One image over retracts a whole step; the next four fit in the room it left.
-		for (const existing of [1, 2, 3, 4, 5]) {
-			expect(retractedFor(existing)).toEqual(firstStep);
-			expect(kept(existing)).toEqual(input.toolResults.slice(0, 15).map(swap => swap.id));
+		const baseline = planInlineSwaps(input).toolResults.map(swap => swap.id);
+		for (const existingImages of [1, 2, 3, 4, 5, 6]) {
+			expect(planInlineSwaps({ ...input, existingImages }).toolResults.map(swap => swap.id)).toEqual(baseline);
 		}
-		// The sixth crosses into the next step: exactly one more step comes back.
-		expect(retractedFor(6)).toEqual([...firstStep, "t14", "t13", "t12", "t11", "t10"]);
 	});
 
 	it("gates the system prompt on frame cap, savings margin, and a carrier user message", () => {

@@ -122,6 +122,7 @@ session start
 normal turn
   user/assistant/tool messages APPEND to the append-only log;
   request N+1 = byte-identical prefix of request N + new tail;
+  adding a screenshot does not evict an older one from the sent history;
   monitor: stablePrefix == previous total, cause "appended".
 
 advisor activity
@@ -143,6 +144,12 @@ compaction
   region + trailing instruction (prefix extension of the last live request);
   post-compaction request starts a new prefix epoch; monitor flags "compaction".
 ```
+
+On a vision-capable route, image retention follows the same epoch boundary as
+text: normal appends and retries do not silently remove earlier attachments to
+make room for a new one. Snapcompact can retire old images and bound its new
+archive when it commits a new prefix. A real provider image or payload limit
+should be surfaced instead of spending the existing cache on an implicit rewrite.
 
 Correctness never depends on caching: with caching disabled or unavailable the
 same requests are simply fully prefilled.
