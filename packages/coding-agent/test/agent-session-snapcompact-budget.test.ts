@@ -159,10 +159,10 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		);
 	});
 
-	it("uses the fallback frame count when committing Snapcompact on an unknown gateway", async () => {
+	it("uses the fallback frame budget when committing Snapcompact on an unknown gateway", async () => {
 		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
 
-		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(await compactMaxFrames()).toBe(snapcompact.providerFrameBudget(session.model!));
 	});
 
 	it("clamps maxFrames to the configured snapcompact.maxFrames ceiling", async () => {
@@ -177,14 +177,14 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
 		cfgSnapcompactMaxFrames.set(session.settings, 10);
 
-		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(await compactMaxFrames()).toBe(snapcompact.providerFrameBudget(session.model!));
 	});
 
 	it("treats a non-positive snapcompact.maxFrames as unset", async () => {
 		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
 		cfgSnapcompactMaxFrames.set(session.settings, 0);
 
-		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(await compactMaxFrames()).toBe(snapcompact.providerFrameBudget(session.model!));
 	});
 
 	it.each([

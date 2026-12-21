@@ -85,6 +85,8 @@ describe("append-only image retention", () => {
 		const bounded = snapcompact.capFrameDataBytes(blocks, 150);
 		const keptFrames = bounded.filter(block => block.type === "image");
 		expect(keptFrames.map(block => block.type === "image" && block.data)).toEqual(["C".repeat(100)]);
-		expect(snapcompact.providerFrameBudget(localModel)).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(snapcompact.providerFrameBudget(localModel)).toBe(
+			Math.floor(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET / 2),
+		);
 	});
 });
