@@ -46,6 +46,9 @@ async function fixture(settingOverrides: Record<string, unknown> = {}) {
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
+		// Auto-thinking must not reach a real judge in the offline test harness; the fork suite runs
+		// without CI's longer per-test timeout, so its network retries would trip Bun's 5s default.
+		"models.noJudge": true,
 		...settingOverrides,
 	});
 	async function create(options: sdk.CreateAgentSessionOptions = {}) {
