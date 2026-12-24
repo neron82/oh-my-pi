@@ -553,6 +553,15 @@ export const cfgSnapcompactMaxFrames = register({
 	},
 });
 
+const EMPTY_TEXT_TOOL_CALL_MODELS: Readonly<Record<string, boolean>> = {};
+
+/** Per `provider/model-id`: whether calls it writes as text run, over `tools.textToolCalls`. Written by the consent prompt. */
+export const cfgToolsTextToolCallModels = register({
+	id: "tools.textToolCallModels",
+	type: "record",
+	default: EMPTY_TEXT_TOOL_CALL_MODELS,
+});
+
 export const cfgToolsTextToolCalls = register({
 	id: "tools.textToolCalls",
 	type: "boolean",

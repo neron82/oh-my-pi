@@ -278,6 +278,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
+import { clampProviderContextAudio } from "./session/provider-audio-budget";
 import { assertProviderContextImageLimits, dropUnreadableContextImages } from "./session/provider-image-budget";
 import {
 	expandDefaultRetryFallbackChains,
@@ -514,6 +515,7 @@ import {
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
+	cfgImagesEvictionStep,
 	cfgImagesNoAutoResize,
 	cfgImagesBlockImages,
 	cfgStartupQuiet,

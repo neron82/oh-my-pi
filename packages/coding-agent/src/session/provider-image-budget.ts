@@ -27,6 +27,19 @@ import { imageDecodeFailureReason } from "../utils/image-input";
  */
 const REQUEST_ENVELOPE_BYTES = 64_000;
 
+export const DEFAULT_EVICTION_STEP_PERCENT = 25;
+
+/**
+ * How much to evict for an `excess` over `budget`: rounded up to steps of `stepPercent` of the
+ * budget. The clamps drop the oldest entries, so while new entries add less than a step the same
+ * prefix stays dropped and every request extends the previous one; the sent prefix moves once per
+ * step instead of once per entry. `0` evicts exactly the excess.
+ */
+export function steppedExcess(excess: number, budget: number, stepPercent = DEFAULT_EVICTION_STEP_PERCENT): number {
+	const step = Math.max(1, Math.floor((budget * Math.max(0, stepPercent)) / 100));
+	return Math.ceil(excess / step) * step;
+}
+
 /**
  * Images a provider request carries, for hard-limit validation.
  *
